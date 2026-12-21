@@ -1,0 +1,32 @@
+{
+  "manifest_version": 3,
+  "name": "Claude Agent Tabs",
+  "version": "2.7.0",
+  "description": "Marks tabs driven by the local Claude /tab agent and puts them in named tab groups.",
+  "permissions": [
+    "tabs",
+    "tabGroups",
+    "storage",
+    "identity",
+    "identity.email",
+    "alarms",
+    "nativeMessaging",
+    "debugger",
+    "downloads"
+  ],
+  "background": {
+    "service_worker": "sw.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_start"
+    }
+  ]
+}

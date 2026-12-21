@@ -1,0 +1,1604 @@
+#!/usr/bin/env python3
+"""tab — drive the user's real Chrome through the Claude Agent Tabs extension.
+
+Transport: Chrome native messaging (see ../native/tab_host.py). There is no
+remote debugging port, so Chrome never shows "Allow remote debugging?", and
+the link survives sleep and Chrome restarts (the extension reconnects itself).
+Everything runs in the background: background windows, background tabs, no
+focus changes.
+
+  tab start <profile-dir> <url>
+        Chrome not running        -> start it in that profile (background)
+        profile has no window     -> new background window with the tab
+        otherwise                 -> new background tab in the profile's window
+        (no tab groups: Chrome saves and syncs every group; agent tabs show a cursor icon)
+  tab list [text] [--profile P]    web tabs already open in connected profiles (the user's too)
+  tab attach <tabId | text> [--profile P]
+                                   act in a tab that's already open; text must match one tab.
+                                   `done` hands it back with its page as is, never closes it
+  tab done [--keep]                close this session's tabs in reverse: tab, the window
+                                   if /tab made it, Chrome if /tab started it; attached tabs
+                                   are handed back open
+                                   (--keep: leave the current tab open and hand it to the user)
+  tab close [all]                  close the current agent tab (or all of this session's)
+  tab tabs                         this session's tabs (popups it opened are adopted)
+  tab switch <tabId>               act in another of this session's tabs
+  tab state [--text]               url, title and numbered interactive elements [i]
+                                   (includes same- and cross-origin iframes)
+  tab find <text>                  state lines containing text
+  tab wait <text>[|<text>...] [--timeout S]
+                                   wait until any of the texts appears (default 15s): page text, or
+                                   an aria-label/title/alt/data-icon (status icons); \\| is a literal |.
+                                   On timeout prints the url, title and the first 30 elements
+  tab click <i> <label> [--confirmed] [--expect TEXT=N]
+  tab click <label> [--nth K]      by label alone: acts only if exactly one element matches
+                                   (exact text/aria-label beats a substring); else lists them
+  tab input <i> <text> <label>     focus, replace contents, type (newlines = Enter)
+  tab input <label> <text>         by label alone (an input/textarea/editor whose label,
+                                   placeholder, aria-label... matches)
+  tab select <i> <option> <label>  choose an option (by text or value) in a <select>
+  tab select <label> <option>
+  tab upload <i> <path> <label>    put a file into an <input type=file>
+  tab upload <label> <path>
+  tab type <text>                  type into the focused element
+  tab keys <key>                   Enter, Tab, Escape, Backspace, ArrowDown, cmd+a, ...
+  tab hover <i> <label>  |  tab hover <label>
+                                   click, go, keys, select, hover and input-with-newline print what
+                                   changed: `+ [i]line` appeared (new index, usable at once), `- line`
+                                   went away; or, on a new url, its title and first elements.
+                                   --quiet skips that (and the extra read before the action)
+  tab drag <i> <label> <target-i | x,y | text:WORDS> [--offset dx,dy]
+                                   press on element i, move with the button held, release on the
+                                   target (x,y and --offset in page pixels); then check with `look`
+  tab dialog accept|dismiss [text] answer an alert/confirm/prompt the page opened
+  tab scroll up|down [px]
+  tab go <url>                     (in an attached tab: needs --confirmed, it leaves the user's page)
+  tab eval <js>                    page JS (awaits promises; bypasses page CSP)
+  tab look [path]                  screenshot (png)
+  tab text [near <words>] [--in <css>] [--lines N] [--max N]
+                                   the page's visible text, blank lines dropped (default 4000 chars);
+                                   near: N lines (default 4) around each hit, up to 6 hits;
+                                   --in: only elements matching a CSS selector. Use instead of
+                                   `eval "...innerText..."`
+  tab do <step> <step> ...         run several commands in one process, stop at the first refusal:
+                                   tab do "click 9 Next" "wait Done" "state"
+                                   (start, done, close, attach, do and win can't be steps)
+  tab net start|stop               record this tab's network requests (start, then act or `go`)
+  tab net [text] [--failed]        recorded requests: id, method, status, ms, type, url
+  tab net body <id>                one response's body
+  tab downloads [--wait] [--timeout S]
+                                   files downloaded in this profile since the session began
+  tab status                       Chrome profiles connected to /tab
+  tab reload-ext                   reload the extension in every connected profile
+  tab profiles                     Chrome profile dirs, names, accounts
+  tab win ...                      native Mac apps, in the background; see SKILL.md
+
+Labels are required on click/input/select/upload/hover/drag: the element at that
+index must still contain the label, so a stale index can't hit the wrong
+element. Given a label without an index, /tab reads the page fresh and acts
+only when one element matches; every guard below still applies to it. Send-like clicks (Send, Submit, Pay, Delete, Reply...) need
+--confirmed after the user approved that exact send; the page must then read
+the same twice, 1s apart, and every --expect must hold.
+"""
+import ctypes, json, os, re, shlex, socket, subprocess, sys, time, uuid, base64
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+WIN = os.path.join(HERE, "tab-win")
+SITES = os.path.join(HERE, "tab-sites")   # site steps: `tab wa ...`, `tab slack ...`
+sys.path.insert(0, HERE)
+import tabplat   # everything that differs between macOS, Linux and Windows
+LOCAL_STATE = tabplat.local_state()
+HOSTS = tabplat.HOSTS
+# Written when /tab starts Chrome; holds that Chrome's pid, so a Chrome the
+# user starts later is never quit by /tab. The native host uses it too.
+STARTED = os.path.expanduser("~/.cache/claude-tab/started-chrome.json")
+KEY = (os.environ.get("TAB_AGENT") or os.environ.get("CLAUDE_CODE_SESSION_ID")
+       or (os.environ.get("CODEX_THREAD_ID") and f"codex-{os.environ['CODEX_THREAD_ID']}")
+       or (os.environ.get("CLAUDE_PID") and f"pid{os.environ['CLAUDE_PID']}") or "default")
+AGENT_PROCS = ("claude", "codex")   # a tab's owner: the agent process that opened it
+STATE_FILE = os.path.expanduser(f"~/.cache/claude-tab/v2-{re.sub(r'[^\w-]', '', KEY)}.json")
+
+SENDLIKE = re.compile(r"\bsend\b|\bsubmit\b|\bpost\b|\bpublish\b|\bpay\b|\bpurchase\b|place order|"
+                      r"\bdelete\b|\bremove\b|\breply\b|\bforward\b|\bapply\b|\bbook\b|\bcheckout\b", re.I)
+MESSAGING_HOSTS = re.compile(r"web\.whatsapp\.com|app\.slack\.com|discord\.com|messages\.google\.com|"
+                             r"teams\.microsoft\.com|teams\.live\.com|web\.telegram\.org|messenger\.com|"
+                             r"instagram\.com/direct|linkedin\.com/messaging|x\.com/messages|twitter\.com/messages", re.I)
+EVAL_DENY = re.compile(r"chrome\.(management|debugger|tabs|windows|runtime)|developerPrivate")
+
+
+# ---------- state ----------
+
+def load_state():
+    try:
+        s = json.load(open(STATE_FILE))
+        return s if isinstance(s, dict) else {"mine": []}
+    except Exception:
+        return {"mine": []}          # missing or corrupt: the extension still knows this session's tabs
+
+
+def save_state(s):
+    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+    tmp = STATE_FILE + f".{os.getpid()}"
+    json.dump(s, open(tmp, "w"), indent=1)
+    os.replace(tmp, STATE_FILE)      # atomic: parallel commands never leave a half-written file
+
+
+def agent():
+    a = load_state().get("agent")
+    if not a:
+        sys.exit("no agent tab for this session; run `tab start <profile> <url>` first")
+    return a
+
+
+# ---------- profiles and the native-messaging link ----------
+
+def profiles():
+    return json.load(open(LOCAL_STATE))["profile"]["info_cache"]
+
+
+def profile_email(profile):
+    p = profiles().get(profile)
+    if p is None:
+        sys.exit(f"unknown Chrome profile {profile!r}; see `tab profiles`")
+    email = (p.get("user_name") or "").strip()
+    if not email:
+        sys.exit(f"profile {profile!r} isn't signed in to a Google account, so /tab can't address it")
+    return email
+
+
+def sock_path(email):
+    return os.path.join(HOSTS, re.sub(r"[^\w@.-]", "", email) + ".sock")
+
+
+FRIENDLY = [
+    (r"^TAB_GONE: ", "refused: the agent tab was closed (by the user or the page). "
+                     "Run `tab tabs` / `tab switch <id>`, or `tab start ...` again."),
+    (r"^DIALOG_OPEN: ", None),
+    (r"^NO_DIALOG: ", "refused: no dialog is open in the agent tab."),
+    (r"^TAB_HELD: ", "refused: another /tab session is driving that tab."),
+    (r"^NOT_WEB: ", "refused: only http and https tabs can be attached."),
+    (r"Cannot access a chrome:// URL|Cannot attach to this target|chrome-extension://",
+     "refused: Chrome doesn't let extensions control this page (chrome://, the Web Store, other extensions)."),
+]
+
+
+def call(email, op, args=None, timeout=60, retry=True):
+    """One request to the extension in the profile signed in as `email`. If the
+    link is momentarily down (helper restarting, extension reloading), wait up
+    to ~12s for it to come back instead of failing."""
+    deadline = time.time() + (12 if retry else 0)
+    while True:
+        try:
+            s = tabplat.connect(sock_path(email), timeout)
+            break
+        except (OSError, ValueError):
+            if time.time() >= deadline:
+                raise ConnectionError(f"no /tab link to {email} (its Chrome windows were closed, or Chrome quit)")
+            time.sleep(0.4)
+    rid = uuid.uuid4().hex
+    s.sendall((json.dumps({"id": rid, "op": op, "args": args or {}}) + "\n").encode())
+    buf = b""
+    try:
+        while not buf.endswith(b"\n"):
+            chunk = s.recv(1 << 20)
+            if not chunk:
+                raise ConnectionError(f"/tab link to {email} closed mid-request")
+            buf += chunk
+    except socket.timeout:
+        sys.exit(f"timed out after {timeout}s waiting for the page ({op}). It may be busy or hung; "
+                 "`tab done` still closes it.")
+    finally:
+        s.close()
+    r = json.loads(buf)
+    if not r.get("ok"):
+        err = str(r.get("error"))
+        for pat, msg in FRIENDLY:
+            if re.search(pat, err):
+                sys.exit(msg or "refused: " + re.sub(pat, "", err))
+        sys.exit(f"error: {err}")
+    return r.get("result")
+
+
+def alive(email):
+    try:
+        return call(email, "ping", timeout=5, retry=False)
+    except (ConnectionError, SystemExit):
+        return None
+
+
+def live_emails():
+    if not os.path.isdir(HOSTS):
+        return []
+    return [f[:-5] for f in os.listdir(HOSTS) if f.endswith(".sock")]
+
+
+chrome_pids = tabplat.chrome_pids
+
+
+def chrome_running():
+    return bool(chrome_pids())
+
+
+front_pid, activate = tabplat.front_pid, tabplat.activate   # macOS only; no-ops elsewhere
+
+
+FOCUS_LOG = os.path.expanduser("~/.cache/claude-tab/focus.log")
+# Ways a person changes app: click, modifier (Cmd+Tab), move, scroll, swipe. Plain
+# typing isn't in the list: it can't switch apps, and it's what they do while
+# Chrome wrongly grabs focus. Mouse down L/R/other, flags, moved, scroll, gesture.
+SWITCH_EVENTS = (1, 3, 25, 12, 5, 22, 29)
+
+
+def seconds_since_user_acted():
+    """Seconds since the person last did anything that could switch apps. If
+    this can't be read, 0: assume they did, and leave focus alone."""
+    return tabplat.seconds_since_user_acted(SWITCH_EVENTS)
+
+
+def focus_log(line):
+    try:
+        with open(FOCUS_LOG, "a") as f:
+            f.write(f"{time.strftime('%F %T')} {line}\n")
+    except OSError:
+        pass
+
+
+def undo_chrome_focus_grab(front, t0, what):
+    """The only place /tab touches app focus. Put the person back ONLY if Chrome
+    took the front during this command and they did nothing that could have
+    switched apps since it began. Any sign they moved, and focus stays theirs
+    (2026-11-01: this used to fire whenever Chrome was in front afterwards, so
+    clicking into Chrome mid-command threw them back to the terminal)."""
+    now = front_pid()
+    if not front or now == front or now not in chrome_pids() or front in chrome_pids():
+        return
+    idle = seconds_since_user_acted()
+    undo = idle > time.time() - t0
+    focus_log(f"{what}: Chrome took the front; user idle {idle:.1f}s of {time.time() - t0:.1f}s; "
+              + ("put back" if undo else "left alone"))
+    if undo:
+        activate(front)
+
+
+def ext_version():
+    """SCRIPT stamped in sw.js on disk: what the running extension must report."""
+    src = open(os.path.join(os.path.dirname(HERE), "extension", "sw.js")).read()
+    return re.search(r"const SCRIPT = '([^']+)'", src).group(1)
+
+
+def fresh_extension(email, ping):
+    """Chrome keeps each profile's copy of the extension code until it's
+    reloaded, so a profile loaded later can run stale code. Reload it when its
+    version differs from the one on disk, and wait for it to reconnect."""
+    want = ext_version()
+    if ping.get("script") == want:   # older builds have no `script`, so they always reload
+        return
+    call(email, "reload", timeout=5)
+    deadline = time.time() + 20
+    time.sleep(1.5)
+    while time.time() < deadline:
+        r = alive(email)
+        if r and r.get("script") == want:
+            return
+        time.sleep(0.5)
+    sys.exit(f"refused: the extension in {email} is on v{ping.get('version')} and didn't reload to v{want}. "
+             "Reload it on chrome://extensions in that profile.")
+
+
+def ensure_link(profile):
+    """Make sure the profile's extension is connected, starting Chrome (or just
+    that profile) in the background if needed. Returns (email, started_chrome)."""
+    email = profile_email(profile)
+    r = alive(email)
+    if r:
+        fresh_extension(email, r)
+        return email, False
+    started = not chrome_running()
+    front, t0 = front_pid(), time.time()
+    # Not running: start it in the background. Running without this profile:
+    # hand the profile to it. --no-startup-window: no window of Chrome's own;
+    # the extension opens a background one.
+    tabplat.launch_chrome(f"--profile-directory={profile}", "--no-startup-window")
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        undo_chrome_focus_grab(front, t0, f"loading {profile}")
+        r = alive(email)
+        if r:
+            fresh_extension(email, r)
+            if started and chrome_pids():
+                json.dump({"pid": min(chrome_pids()), "at": time.time()}, open(STARTED, "w"))
+            return email, started
+        time.sleep(0.5)
+    sys.exit(f"refused: Chrome's {profile} ({email}) never connected to /tab. Is the Claude Agent Tabs "
+             "extension (v2) loaded in that profile? Run `tab status`.")
+
+
+# ---------- page helpers (Chrome DevTools protocol via chrome.debugger) ----------
+
+def cdp(method, params=None, timeout=30, session=None):
+    a = agent()
+    args = {"tabId": a["tabId"], "method": method, "params": params or {}}
+    if session:
+        args["sessionId"] = session
+    return call(a["email"], "cdp", args, timeout=timeout)
+
+
+def dialog_notice(d):
+    return (f"the page opened a {d.get('type')} dialog: \"{d.get('message')}\". "
+            "Answer it with `tab dialog accept|dismiss [text]`.")
+
+
+def js(expr, timeout=25, session=None):
+    r = cdp("Runtime.evaluate", {"expression": expr, "awaitPromise": True, "returnByValue": True,
+                                 "userGesture": True}, timeout=timeout, session=session)
+    if "__dialog" in r:
+        print(dialog_notice(r["__dialog"]))
+        sys.exit(0)
+    if r.get("exceptionDetails"):
+        d = r["exceptionDetails"]
+        sys.exit("error: " + (d.get("exception", {}).get("description") or d.get("text") or "page JS failed")[:400])
+    return r.get("result", {}).get("value")
+
+
+STATE_JS = r"""
+(() => {
+  const SEL = 'a[href],button,input:not([type=hidden]),textarea,select,summary,[contenteditable=""],[contenteditable=true],' +
+    '[role=button],[role=link],[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],[role=tab],[role=checkbox],' +
+    '[role=radio],[role=option],[role=textbox],[role=combobox],[role=switch],[role=gridcell],[role=row],[onclick],' +
+    '[aria-haspopup],[tabindex]';
+  const out = [], els = [];
+  const vis = (e) => { const r = e.getClientRects(); if (!r.length) return false;
+    const s = getComputedStyle(e); return s.visibility !== 'hidden' && s.display !== 'none' && +s.opacity !== 0; };
+  const a = (e, n) => (e.getAttribute && e.getAttribute(n)) || '';
+  const desc = (e) => {
+    const bits = [e.tagName.toLowerCase()];
+    for (const n of ['role', 'type', 'name', 'id', 'aria-label', 'placeholder', 'title', 'alt']) {
+      const v = n === 'id' ? e.id : a(e, n); if (v) bits.push(`${n}=${String(v).slice(0, 80)}`);
+    }
+    if (e.disabled || a(e, 'aria-disabled') === 'true') bits.push('disabled');
+    if (e.value && typeof e.value === 'string' && e.type !== 'password') bits.push(`value=${e.value.slice(0, 80)}`);
+    const h = a(e, 'href'); if (h && !h.startsWith('javascript')) bits.push(`href=${h.slice(0, 100)}`);
+    const t = (e.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    return `<${bits.join(' ')}> ${t}`;
+  };
+  const walk = (root) => {
+    for (const e of root.querySelectorAll('*')) {
+      if (e.shadowRoot) walk(e.shadowRoot);
+      if (e.tagName === 'IFRAME') { try { if (e.contentDocument) walk(e.contentDocument); } catch (x) {} }
+      if (els.length >= 2000) return;
+      if (e.matches && e.matches(SEL) && vis(e)) { els.push(e); out.push(`[${els.length - 1}]${desc(e)}`); }
+    }
+  };
+  walk(document);
+  window.__claudeEls = els;
+  return `url: ${location.href}\ntitle: ${document.title}\n` + out.join('\n');
+})()
+"""
+
+# Runs inside the element's own document: returns the element or throws.
+EL = "(() => { const e = (window.__claudeEls || [])[%d]; if (!e || !e.isConnected) throw new Error('STALE'); return e; })()"
+
+DESC_JS = r"""
+((e) => {
+  const a = (n) => (e.getAttribute && e.getAttribute(n)) || '';
+  return [(e.innerText || '').slice(0, 200), a('aria-label'), a('title'), e.value || '', a('placeholder'),
+          a('name'), a('alt'), e.id || '', a('data-tooltip'),
+          ...(e.labels ? [...e.labels].map(l => (l.innerText || '').slice(0, 120)) : [])].filter(Boolean).join(' | ');
+})"""
+
+# The same listing as STATE_JS without renumbering: window.__claudeEls (what the
+# agent's indices point at) is left alone. Used for before/after comparisons.
+SNAP_JS = STATE_JS.replace("window.__claudeEls = els;", "")
+
+# Which of window.__claudeEls match a label (already lowercased, spaces squeezed).
+# Tier 0: the visible text or aria-label is exactly the label; 1: the title, value,
+# placeholder, alt, tooltip or a <label> is exactly it; 2: any of those, the name
+# or the id contains it. An element wrapping another hit as good or better (a row
+# around its button) is dropped. Returns [[index, tier, kind], ...].
+MATCH_JS = r"""
+((want) => {
+  const els = window.__claudeEls || [];
+  const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const a = (e, n) => (e.getAttribute && e.getAttribute(n)) || '';
+  const kindOf = (e) => {
+    const t = e.tagName, ty = String(e.type || '').toLowerCase();
+    if (t === 'SELECT') return 'select';
+    if (t === 'INPUT' && ty === 'file') return 'file';
+    if (t === 'TEXTAREA' || e.isContentEditable || /^(textbox|combobox|searchbox)$/.test(a(e, 'role')) ||
+        (t === 'INPUT' && !/^(button|submit|reset|checkbox|radio|image|range|color|file)$/.test(ty))) return 'edit';
+    return 'other';
+  };
+  const hits = [];
+  els.forEach((e, i) => {
+    if (!e || !e.isConnected) return;
+    const text = norm(e.innerText), aria = norm(a(e, 'aria-label'));
+    const named = [a(e, 'title'), typeof e.value === 'string' && e.type !== 'password' ? e.value : '',
+                   a(e, 'placeholder'), a(e, 'alt'), a(e, 'data-tooltip'),
+                   ...(e.labels ? [...e.labels].map((l) => l.innerText) : [])].map(norm);
+    const all = [text, aria, ...named, norm(a(e, 'name')), norm(e.id)];
+    const tier = (text === want || aria === want) ? 0 : named.includes(want) ? 1 :
+                 all.some((v) => v && v.includes(want)) ? 2 : -1;
+    if (tier >= 0) hits.push({i, tier, e});
+  });
+  return hits.filter((h) => !hits.some((o) => o !== h && o.tier <= h.tier && h.e.contains(o.e)))
+             .map((h) => [h.i, h.tier, kindOf(h.e)]);
+})"""
+
+# One cheap check for `wait`: does any alternative (lowercased) appear in the
+# page text, or in an attribute pages put status on (a WhatsApp tick is only an
+# icon's aria-label / data-icon)? Walks open shadow roots and same-origin frames.
+# Returns [alternative index, where] or null.
+WAIT_JS = r"""
+((alts) => {
+  const has = (s) => { if (!s) return -1; s = String(s).toLowerCase();
+    for (let k = 0; k < alts.length; k++) if (s.includes(alts[k])) return k; return -1; };
+  const ATTRS = ['aria-label', 'title', 'alt', 'data-icon', 'placeholder', 'data-tooltip', 'name', 'id'];
+  const look = (doc) => {
+    let k = has(doc.body && doc.body.innerText);
+    if (k >= 0) return [k, 'text'];
+    const walk = (root) => {
+      for (const e of root.querySelectorAll('*')) {
+        if (e.shadowRoot) {
+          for (const c of e.shadowRoot.children) { const j = has(c.innerText); if (j >= 0) return [j, 'text']; }
+          const r = walk(e.shadowRoot); if (r) return r;
+        }
+        if (e.tagName === 'IFRAME') { try { const d = e.contentDocument; if (d) { const r = look(d); if (r) return r; } } catch (x) {} }
+        for (const n of ATTRS) {
+          const j = has(e.getAttribute(n));
+          if (j >= 0 && e.getClientRects().length) return [j, n];
+        }
+        if ((e.tagName === 'INPUT' || e.tagName === 'TEXTAREA') && e.type !== 'password') {
+          const j = has(e.value); if (j >= 0) return [j, 'value'];
+        }
+      }
+      return null;
+    };
+    return walk(doc);
+  };
+  return look(document);
+})"""
+
+
+def full_state():
+    """Main page plus every cross-origin iframe (each has its own debugger
+    session). Frame elements get indices after the main page's; the mapping is
+    kept in the session state so later commands find the right frame."""
+    main = js(STATE_JS)
+    n = len(re.findall(r"^\[\d+\]", main, re.M))
+    parts, fmap, base = [main], [], n
+    a = agent()
+    try:
+        fl = call(a["email"], "frames", {"tabId": a["tabId"]}, timeout=10) or []
+    except SystemExit:
+        fl = []
+    for f in fl:
+        try:
+            r = cdp("Runtime.evaluate", {"expression": STATE_JS, "returnByValue": True}, session=f["sessionId"], timeout=10)
+            txt = r.get("result", {}).get("value") or ""
+        except SystemExit:
+            continue
+        lines = [l for l in txt.splitlines() if re.match(r"^\[\d+\]", l)]
+        if not lines:
+            continue
+        renum = [re.sub(r"^\[(\d+)\]", lambda m: f"[{base + int(m.group(1))}]", l) for l in lines]
+        parts.append(f"--- frame {f['url'][:100]} ---\n" + "\n".join(renum))
+        fmap.append({"sid": f["sessionId"], "target": f.get("targetId"), "base": base, "count": len(lines)})
+        base += len(lines)
+    s = load_state()
+    s["frames"] = fmap
+    save_state(s)
+    return "\n".join(parts)
+
+
+def resolve(i):
+    """Global index -> (debugger session or None for the main page, local index)."""
+    i = int(i)
+    for f in load_state().get("frames", []):
+        if f["base"] <= i < f["base"] + f["count"]:
+            return f["sid"], i - f["base"]
+    return None, i
+
+
+def on_el(i, body, timeout=25):
+    """Run `body` (JS using `e`) against element i in its own document."""
+    sid, li = resolve(i)
+    try:
+        return js(f"(() => {{ const e = {EL % li}; {body} }})()", timeout=timeout, session=sid)
+    except SystemExit as x:
+        if "STALE" in str(x):
+            sys.exit(f"refused: no element at index {i} now. Re-run `tab state`.")
+        raise
+
+
+def describe(i):
+    return on_el(i, f"return ({DESC_JS})(e);")
+
+
+def verify_label(i, label, kind):
+    if not label:
+        sys.exit(f"refused: `tab {kind}` needs a label naming the element (e.g. `tab {kind} {i} \"Sign in\"`), "
+                 "so a stale index can't hit the wrong element.")
+    d = describe(i)
+    if squeeze(label) not in squeeze(d):
+        sys.exit(f"refused: element {i} is now {d[:160]!r}, which doesn't contain {label!r}. "
+                 "The page changed. Re-run `tab state` and use the new index.")
+    return d
+
+
+def squeeze(s):
+    return re.sub(r"\s+", " ", str(s or "")).strip().lower()
+
+
+def page_lines(state_text):
+    """url, title and the element lines of a state listing."""
+    url = title = ""
+    for l in state_text.splitlines()[:2]:
+        if l.startswith("url: "):
+            url = l[5:]
+        elif l.startswith("title: "):
+            title = l[7:]
+    return url, title, [l for l in state_text.splitlines() if re.match(r"^\[\d+\]", l)]
+
+
+def quiet_state():
+    """The page as `state` would list it, without renumbering anything or writing
+    the session file: indices the agent already holds stay valid."""
+    a = agent()
+    parts = [js(SNAP_JS)]
+    try:
+        fl = call(a["email"], "frames", {"tabId": a["tabId"]}, timeout=10) or []
+    except SystemExit:
+        fl = []
+    for f in fl:
+        try:
+            r = cdp("Runtime.evaluate", {"expression": SNAP_JS, "returnByValue": True}, session=f["sessionId"], timeout=10)
+            parts.append(r.get("result", {}).get("value") or "")
+        except SystemExit:
+            continue
+    return "\n".join(parts)
+
+
+def snapshot():
+    return re.sub(r"\[\d+\]", "[]", quiet_state())
+
+
+def before_change(quiet):
+    """What `report_change` compares against: (url, element lines without their
+    indices), or None when nothing is to be reported."""
+    if quiet:
+        return None
+    try:
+        url, _, lines = page_lines(quiet_state())
+    except SystemExit as x:
+        if x.code in (0, None):
+            raise
+        return None
+    return url, [re.sub(r"^\[\d+\]", "", l) for l in lines]
+
+
+CHANGE_CAP = 25
+
+
+def report_change(before, quiet=False, listing=False):
+    """After an action: print the elements that appeared (+, with the new index)
+    and went away (-); on a new url (or `listing`), the title and first elements.
+    Renumbers like `state`, so the printed indices can be used straight away."""
+    if quiet:
+        return
+    try:
+        url, title, lines = page_lines(full_state())
+    except SystemExit as x:
+        if x.code in (0, None):
+            raise
+        print(f"(couldn't read the page afterwards: {str(x.code)[:120]})")
+        return
+    if listing or before is None or url != before[0]:
+        if not listing:
+            print(f"new page: {url}")
+        print(f"title: {title}")
+        print("\n".join(lines[:CHANGE_CAP]) or "(no interactive elements)")
+        if len(lines) > CHANGE_CAP:
+            print(f"({len(lines) - CHANGE_CAP} more; run `tab state`)")
+        return
+    left = {}
+    for l in before[1]:
+        left[l] = left.get(l, 0) + 1
+    added = []
+    for l in lines:
+        bare = re.sub(r"^\[\d+\]", "", l)
+        if left.get(bare):
+            left[bare] -= 1
+        else:
+            added.append("+ " + l)
+    gone = []
+    for l in before[1]:
+        if left.get(l, 0) > 0:
+            left[l] -= 1
+            gone.append("- " + l)
+    out = added + gone
+    if not out:
+        print("(no change to the page's elements)")
+        return
+    print(f"changed: {len(added)} appeared, {len(gone)} went away")
+    print("\n".join(out[:CHANGE_CAP]))
+    if len(out) > CHANGE_CAP:
+        print(f"({len(out) - CHANGE_CAP} more; run `tab state`)")
+
+
+def find_by_label(label, kind, nth=None):
+    """Global index of the one element matching `label` (fresh `state`), plus
+    the before-snapshot that read gives. Refuses with the candidates otherwise."""
+    st = full_state()
+    url, _, lines = page_lines(st)
+    by_index = {int(re.match(r"^\[(\d+)\]", l).group(1)): l for l in lines}
+    want = squeeze(label)
+    if not want:
+        sys.exit(f"refused: `tab {kind}` needs an index or a label.")
+    hits = [(i, t, k) for i, t, k in js(f"({MATCH_JS})({json.dumps(want)})") or []]
+    for f in load_state().get("frames", []):
+        try:
+            r = cdp("Runtime.evaluate", {"expression": f"({MATCH_JS})({json.dumps(want)})", "returnByValue": True},
+                    session=f["sid"], timeout=10)
+            hits += [(f["base"] + i, t, k) for i, t, k in r.get("result", {}).get("value") or []]
+        except SystemExit:
+            continue
+    hits = [h for h in hits if h[0] in by_index]
+    want_kind = {"input": "edit", "select": "select", "upload": "file"}.get(kind)
+    if want_kind and any(k == want_kind for _, _, k in hits):
+        hits = [h for h in hits if h[2] == want_kind]
+    before = (url, [re.sub(r"^\[\d+\]", "", l) for l in lines])
+    if hits:
+        best = min(t for _, t, _ in hits)
+        top = sorted(i for i, t, _ in hits if t == best)
+        if nth is not None:
+            if not 1 <= nth <= len(top):
+                sys.exit(f"refused: --nth {nth}, but {len(top)} element(s) match {label!r}.")
+            return top[nth - 1], before
+        if len(top) == 1:
+            return top[0], before
+        shown = top[:10]
+        sys.exit(f"refused: {len(top)} elements match {label!r}; nothing was done. Pick one by index "
+                 f"(`tab {kind} <i> ...` with the label) or add --nth K:\n"
+                 + "\n".join(by_index[i][:200] for i in shown)
+                 + (f"\n({len(top) - 10} more)" if len(top) > 10 else ""))
+    words = [w for w in re.findall(r"\w{3,}", want)]
+    near = [l for l in lines if any(w in l.lower() for w in words)][:10]
+    sys.exit(f"refused: no element on the page matches {label!r}; nothing was done. url: {url}\n"
+             + ("Elements with some of those words:\n" + "\n".join(l[:200] for l in near) if near
+                else "Elements now:\n" + "\n".join(l[:200] for l in lines[:10]) + "\n(run `tab state` for all)"))
+
+
+def stable_page(expects):
+    for _ in range(3):
+        a = snapshot(); time.sleep(1.0); b = snapshot()
+        if a == b:
+            for text, n in expects:
+                if b.count(text) != n:
+                    sys.exit(f"refused: expected {n} x {text!r} on the page, found {b.count(text)}. Nothing was clicked.")
+            return
+    sys.exit("refused: the page kept changing across three 1s checks. Nothing was clicked. Tell the user.")
+
+
+def here():
+    return js("location.href") or ""
+
+
+def guard_send(desc, confirmed, expects):
+    if not SENDLIKE.search(desc):
+        return
+    if not confirmed:
+        sys.exit(f"refused: {desc[:120]!r} looks like a send/submit/pay/delete control. Show the user exactly what "
+                 "will go out, get approval for this send, then rerun with --confirmed.")
+    stable_page(expects)
+
+
+def guard_keys(k, confirmed):
+    k = k.lower()
+    if "enter" not in k and "return" not in k:
+        return
+    if re.search(r"(meta|cmd|command|control|ctrl)\s*\+\s*(enter|return)", k) and not confirmed:
+        sys.exit("refused: Cmd/Ctrl+Enter sends in mail and chat apps. Get the user's approval, then add --confirmed.")
+    if MESSAGING_HOSTS.search(here()) and not confirmed:
+        sys.exit("refused: Enter sends a message on this site. Get the user's approval, then add --confirmed.")
+
+
+def guard_newlines(text, confirmed):
+    if ("\n" in text or "\r" in text) and MESSAGING_HOSTS.search(here()) and not confirmed:
+        sys.exit("refused: a newline sends a message on this site. Type one line, or get approval and add --confirmed.")
+
+
+KEYS = {"enter": ("Enter", 13, "\r"), "return": ("Enter", 13, "\r"), "tab": ("Tab", 9, ""), "escape": ("Escape", 27, ""),
+        "esc": ("Escape", 27, ""), "backspace": ("Backspace", 8, ""), "delete": ("Delete", 46, ""),
+        "arrowdown": ("ArrowDown", 40, ""), "arrowup": ("ArrowUp", 38, ""), "arrowleft": ("ArrowLeft", 37, ""),
+        "arrowright": ("ArrowRight", 39, ""), "down": ("ArrowDown", 40, ""), "up": ("ArrowUp", 38, ""),
+        "home": ("Home", 36, ""), "end": ("End", 35, ""), "pagedown": ("PageDown", 34, ""), "pageup": ("PageUp", 33, ""),
+        "space": (" ", 32, " ")}
+MODS = {"alt": 1, "option": 1, "ctrl": 2, "control": 2, "meta": 4, "cmd": 4, "command": 4, "shift": 8}
+
+
+def press(combo, session=None):
+    parts = [p for p in re.split(r"\s*\+\s*", combo.strip()) if p]
+    mods = sum(MODS.get(p.lower(), 0) for p in parts[:-1])
+    k = parts[-1]
+    if k.lower() in KEYS:
+        key, code, text = KEYS[k.lower()]
+    else:
+        key, code, text = k, ord(k.upper()[0]), k
+    if mods & ~8:
+        text = ""                    # shortcuts don't insert text
+    base = {"key": key, "code": key if len(key) > 1 else f"Key{key.upper()}", "windowsVirtualKeyCode": code,
+            "modifiers": mods}
+    cdp("Input.dispatchKeyEvent", {**base, "type": "keyDown" if text else "rawKeyDown", **({"text": text} if text else {})}, session=session)
+    cdp("Input.dispatchKeyEvent", {**base, "type": "keyUp"}, session=session)
+
+
+def type_text(text, session=None):
+    lines = text.replace("\r\n", "\n").split("\n")
+    for n, line in enumerate(lines):
+        if line:
+            cdp("Input.insertText", {"text": line}, session=session)
+        if n < len(lines) - 1:
+            press("Enter", session=session)
+
+
+# Where to aim a real mouse event at element e, in top-page coordinates; null if
+# something else covers that point or the element is in a cross-origin frame.
+# Also raises a "click shield" on the element's document: until it's lowered,
+# any mouse event that doesn't land on e (or inside it) is swallowed. A real
+# click aims at coordinates, and a background tab can be stale about scrolling
+# or a list can reorder in between (2026-09-28 stress test: one wrong click);
+# the shield turns that into a harmless miss, which then falls back to a
+# page-level click on the right element.
+# In a cross-origin frame the walk stops at that frame's own top (the frame_aim
+# caller adds where the frame sits on the page), and the shield covers that frame.
+AIM_JS = r"""
+  e.scrollIntoView({block: 'center', inline: 'center'});
+  const r = e.getBoundingClientRect();
+  let x = r.left + r.width / 2, y = r.top + r.height / 2;
+  const hit = e.ownerDocument.elementFromPoint(x, y);
+  if (!hit || !(hit === e || e.contains(hit) || hit.contains(e))) return null;
+  let w = e.ownerDocument.defaultView, top = e.ownerDocument;
+  try {
+    while (w !== w.top) { const fr = w.frameElement.getBoundingClientRect(); x += fr.left; y += fr.top; w = w.parent; top = w.document; }
+  } catch (err) { if (!IN_FRAME) return null; }
+  const doc = e.ownerDocument, W = e.ownerDocument.defaultView;
+  W.__claudeHit = false;
+  const guard = (ev) => {
+    if (!ev.isTrusted) return;
+    const inside = ev.target === e || e.contains(ev.target) || (ev.composedPath && ev.composedPath().includes(e));
+    if (!inside) { ev.stopImmediatePropagation(); ev.preventDefault(); }
+    else if (ev.type === 'click') W.__claudeHit = true;
+  };
+  const types = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'auxclick', 'contextmenu'];
+  for (const d of new Set([doc, top])) for (const t of types) d.addEventListener(t, guard, true);
+  W.__claudeUnshield = () => { for (const d of new Set([doc, top])) for (const t of types) d.removeEventListener(t, guard, true); };
+  setTimeout(() => W.__claudeUnshield && W.__claudeUnshield(), 3000);
+  return [x, y];
+"""
+
+SHIELD_RESULT = "const W = e.ownerDocument.defaultView; const h = !!W.__claudeHit; W.__claudeUnshield && W.__claudeUnshield(); return h;"
+
+
+def visible_for_input():
+    """True if real mouse input will reach the agent tab right away. A hidden tab
+    gets input late (a real click would arrive after the fallback: a double
+    click), so it's brought forward inside /tab's own window, or skipped."""
+    if js("document.visibilityState") == "visible":
+        return True
+    a = agent()
+    try:
+        r = call(a["email"], "ensureVisible", {"tabId": a["tabId"]}, timeout=10)
+    except SystemExit:
+        return False
+    if r.get("switched"):
+        time.sleep(0.1)
+    return bool(r.get("visible")) and js("document.visibilityState") == "visible"
+
+
+def aim_at(i):
+    """Top-page [x, y] for a real mouse event on element i, or None to fall back
+    to a page-level click. Handles the top page and direct cross-origin iframes."""
+    sid, _ = resolve(i)
+    if not visible_for_input():
+        return None
+    if not sid:
+        return on_el(i, AIM_JS.replace("IN_FRAME", "false"))
+    target = next((f.get("target") for f in load_state().get("frames", []) if f["sid"] == sid), None)
+    if not target:
+        return None
+    try:
+        node = cdp("DOM.getFrameOwner", {"frameId": target})["backendNodeId"]
+        cdp("DOM.scrollIntoViewIfNeeded", {"backendNodeId": node})
+    except (SystemExit, KeyError):
+        return None                  # a frame nested deeper: its owner isn't on the top page
+    local = on_el(i, AIM_JS.replace("IN_FRAME", "true"))
+    if not local:
+        return None
+    try:
+        box = cdp("DOM.getBoxModel", {"backendNodeId": node})["model"]["content"]
+        x, y = box[0] + local[0], box[1] + local[1]
+        # The shield only covers the frame, so the top page must agree the point
+        # is on this iframe, or the click could land on something over it.
+        obj = cdp("DOM.resolveNode", {"backendNodeId": node})["object"]["objectId"]
+        ok = cdp("Runtime.callFunctionOn", {"objectId": obj, "returnByValue": True,
+                                            "functionDeclaration": f"function() {{ return document.elementFromPoint({x}, {y}) === this; }}"})
+        if ok.get("result", {}).get("value") is True:
+            return [x, y]
+    except (SystemExit, KeyError):
+        pass
+    on_el(i, SHIELD_RESULT)          # no real click coming: lower the shield now
+    return None
+
+
+def mouse(kind, x, y, buttons=True):
+    base = {"x": x, "y": y}
+    if kind == "move":
+        cdp("Input.dispatchMouseEvent", {**base, "type": "mouseMoved"})
+    else:
+        cdp("Input.dispatchMouseEvent", {**base, "type": "mouseMoved"})
+        cdp("Input.dispatchMouseEvent", {**base, "type": "mousePressed", "button": "left", "buttons": 1, "clickCount": 1})
+        cdp("Input.dispatchMouseEvent", {**base, "type": "mouseReleased", "button": "left", "buttons": 0, "clickCount": 1})
+
+
+# Drag: where element e sits on screen, in top-page coordinates, with no click
+# shield (the shield would swallow the release over the drop target). Null if
+# something covers e's centre or e is in a cross-origin frame.
+DRAG_AIM_JS = r"""
+  e.scrollIntoView({block: 'center', inline: 'center'});
+  const r = e.getBoundingClientRect();
+  let x = r.left + r.width / 2, y = r.top + r.height / 2;
+  const hit = e.ownerDocument.elementFromPoint(x, y);
+  if (!hit || !(hit === e || e.contains(hit) || hit.contains(e))) return null;
+  let w = e.ownerDocument.defaultView;
+  try {
+    while (w !== w.top) { const fr = w.frameElement.getBoundingClientRect(); x += fr.left; y += fr.top; w = w.parent; }
+  } catch (err) { return null; }
+  return [x, y];
+"""
+
+# The first visible occurrence of some text in the top document: [x, y] of its
+# centre, or null. Used to drop onto a label such as "By:" that isn't an
+# interactive element and so has no index.
+TEXT_AIM_JS = r"""(want) => {
+  const w = want.toLowerCase(), tw = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  for (let n; (n = tw.nextNode()); ) {
+    const at = n.data.toLowerCase().indexOf(w);
+    if (at < 0) continue;
+    const rg = document.createRange(); rg.setStart(n, at); rg.setEnd(n, at + want.length);
+    const r = rg.getBoundingClientRect();
+    if (r.width && r.height && r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth)
+      return [r.left + r.width / 2, r.top + r.height / 2, r.width, r.height];
+  }
+  return null;
+}"""
+
+
+def drag(x0, y0, x1, y1, steps=12):
+    """Press at (x0, y0), move in steps with the button held, release at (x1, y1)."""
+    cdp("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x0, "y": y0})
+    cdp("Input.dispatchMouseEvent", {"type": "mousePressed", "x": x0, "y": y0, "button": "left", "buttons": 1, "clickCount": 1})
+    for n in range(1, steps + 1):
+        f = n / steps
+        cdp("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x0 + (x1 - x0) * f, "y": y0 + (y1 - y0) * f,
+                                         "button": "left", "buttons": 1})
+        time.sleep(0.03)
+    time.sleep(0.1)
+    cdp("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": x1, "y": y1, "button": "left", "buttons": 0, "clickCount": 1})
+
+
+JS_CLICK = """
+  e.scrollIntoView({block: 'center'});
+  const r = e.getBoundingClientRect(), o = {bubbles: true, cancelable: true, composed: true, view: e.ownerDocument.defaultView,
+    clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, button: 0};
+  for (const t of ['pointerover', 'mouseover', 'pointerdown', 'mousedown']) e.dispatchEvent(new (t.startsWith('pointer') ? PointerEvent : MouseEvent)(t, o));
+  if (e.focus) e.focus();
+  for (const t of ['pointerup', 'mouseup']) e.dispatchEvent(new (t.startsWith('pointer') ? PointerEvent : MouseEvent)(t, o));
+  e.click(); return 1;
+"""
+
+
+def open_blocked_popups(since_ms, before):
+    """Chrome blocks new tabs and popups opened by a background tab. If the click
+    asked for one (Page.windowOpen) and no new tab appeared, open that URL as a
+    new background agent tab of this session."""
+    a = agent()
+    settle()
+    time.sleep(0.05)
+    try:
+        urls = call(a["email"], "windowOpens", {"tabId": a["tabId"], "since": since_ms}, timeout=10, retry=False) or []
+    except (ConnectionError, SystemExit):
+        return
+    if not urls or set(session_tabs()) - before:
+        return
+    for url in dict.fromkeys(urls):
+        r = call(a["email"], "openFor", {"tabId": a["tabId"], "url": url}, timeout=10)
+        s = load_state()
+        s.setdefault("mine", []).append({"email": a["email"], "tabId": r["tabId"]})
+        save_state(s)
+        print(f"the page opened a new tab ({url[:100]}); Chrome blocks that from a background tab, "
+              f"so /tab opened it as tab {r['tabId']}. `tab switch {r['tabId']}` to act in it.")
+
+
+# Resolves once the DOM has had no mutations for `quiet` ms, or after `max` ms
+# on pages that never stop changing (spinners, clocks).
+SETTLE_JS = """new Promise(res => { const t0 = Date.now(); let t;
+  const done = () => { mo.disconnect(); clearTimeout(t); res(Date.now() - t0); };
+  const mo = new MutationObserver(() => { clearTimeout(t); t = setTimeout(done, %d); });
+  mo.observe(document, {subtree: true, childList: true, attributes: true, characterData: true});
+  t = setTimeout(done, %d); setTimeout(done, %d); })"""
+
+
+def settle(max_s=3.0, quiet_ms=200):
+    """Wait for the page to stop changing after an action, so the next `state`
+    sees the result without a blind `sleep`. A navigation kills the in-page
+    promise; then wait for the new document instead."""
+    try:
+        js(SETTLE_JS % (quiet_ms, quiet_ms, int(max_s * 1000)), timeout=max_s + 5)
+    except SystemExit as x:
+        if x.code in (0, None):      # a dialog opened; js() already said so
+            raise
+        wait_loaded(timeout=10)
+
+
+def wait_loaded(timeout=20, committed=False):
+    """committed: the new document is already in place (Page.navigate has returned).
+    Otherwise give a navigation up to 1s to replace about:blank or the old page."""
+    deadline = time.time() + timeout
+    if not committed:
+        leave = time.time() + 1.0
+        while time.time() < leave:
+            try:
+                if js("location.href", timeout=8) != "about:blank":
+                    break
+            except SystemExit:
+                pass
+            time.sleep(0.05)
+    while time.time() < deadline:
+        try:
+            if js("document.readyState", timeout=8) in ("complete", "interactive"):
+                if js("document.readyState", timeout=8) == "complete":
+                    return
+        except SystemExit:
+            pass
+        time.sleep(0.05)
+
+
+def wait_for(query, limit):
+    """Wait until any `|`-separated alternative shows in the page (text, or a
+    status attribute such as an icon's aria-label). One page evaluation a poll;
+    cross-origin frames are looked at about once a second. On timeout, exit
+    non-zero with the url, title and first elements, so no `state` is needed."""
+    alts = [x.replace("\\|", "|").strip() for x in re.split(r"(?<!\\)\|", query)]
+    alts = [x for x in alts if x]
+    if not alts:
+        sys.exit("usage: tab wait <text>[|<text>...] [--timeout S]")
+    low = json.dumps([x.lower() for x in alts])
+    expr = f"({WAIT_JS})({low})"
+    a = agent()
+    t0, frames_at = time.time(), 0.0
+    while True:
+        hit = None
+        try:
+            hit = js(expr, timeout=10)
+            if not hit and time.time() - frames_at >= 1.0:
+                frames_at = time.time()
+                for f in call(a["email"], "frames", {"tabId": a["tabId"]}, timeout=10) or []:
+                    try:
+                        r = cdp("Runtime.evaluate", {"expression": expr, "returnByValue": True},
+                                session=f["sessionId"], timeout=10)
+                    except SystemExit as x:
+                        if not str(x.code).startswith("error:"):
+                            raise
+                        continue
+                    hit = r.get("result", {}).get("value")
+                    if hit:
+                        break
+        except SystemExit as x:
+            # A page mid-navigation has no context to evaluate in: try again.
+            if x.code in (0, None) or not str(x.code).startswith(("error:", "timed out")):
+                raise
+        if hit:
+            where = "" if hit[1] == "text" else f" (in an element's {hit[1]})"
+            print(f"found {alts[hit[0]]!r}{where} after {time.time() - t0:.1f}s")
+            return
+        if time.time() - t0 >= limit:
+            break
+        time.sleep(0.15)
+    msg = f"refused: {' or '.join(repr(x) for x in alts)} didn't appear within {limit:.0f}s"
+    try:
+        url, title, lines = page_lines(full_state())
+        msg += f"\nurl: {url}\ntitle: {title}\n" + ("\n".join(l[:200] for l in lines[:30]) or "(no interactive elements)")
+        if len(lines) > 30:
+            msg += f"\n({len(lines) - 30} more; run `tab state`)"
+    except SystemExit as x:
+        if x.code in (0, None):
+            raise
+    sys.exit(msg)
+
+
+# ---------- lifecycle ----------
+
+def owner_pid():
+    """The agent process this command runs under (nearest `claude` or `codex`
+    ancestor). Tabs live as long as it does; TAB_OWNER_PID overrides (tests)."""
+    if os.environ.get("TAB_OWNER_PID"):
+        return int(os.environ["TAB_OWNER_PID"])
+    return tabplat.ancestor_named(os.getppid(), AGENT_PROCS)
+
+
+def start(profile, url, group=None, color=None):
+    email, started = ensure_link(profile)
+    r = call(email, "open", {"url": url, "group": group, "color": color, "session": KEY, "ownerPid": owner_pid()})
+    s = load_state()
+    s.setdefault("since", time.time())
+    s["agent"] = {"email": email, "profile": profile, "tabId": r["tabId"], "group": group}
+    s["mine"] = [m for m in s.get("mine", []) if m.get("tabId") != r["tabId"]] + [{"email": email, "tabId": r["tabId"]}]
+    s["frames"] = []
+    save_state(s)
+    wait_loaded()
+    how = ", ".join(x for x in ("started Chrome" if started else "", "new window" if r.get("createdWindow") else "") if x)
+    print(f"agent background tab in {profile} ({email}){', ' + how if how else ''}: {here()}")
+
+
+def all_tabs(profile=None):
+    """Web tabs open in the connected profiles, each with its email."""
+    rows = []
+    for email in ([profile_email(profile)] if profile else live_emails()):
+        r = alive(email)
+        if not r:
+            if profile:
+                sys.exit(f"refused: {profile} ({email}) isn't connected to /tab; `tab status` shows which are.")
+            continue
+        fresh_extension(email, r)
+        rows += [{**t, "email": email} for t in call(email, "allTabs", timeout=10) or []]
+    return rows
+
+
+def tab_line(t):
+    marks = [m for m, on in (("front", t.get("front")), ("asleep", t.get("discarded")),
+                             ("agent" if t.get("session") else "", t.get("session"))) if on]
+    return f"{t['tabId']}  {t['email']}  {(t.get('title') or '')[:50]!r}  {(t.get('url') or '')[:90]}" + \
+           (f"  ({', '.join(marks)})" if marks else "")
+
+
+def attach(want, profile=None):
+    rows = all_tabs(profile)
+    if re.fullmatch(r"\d+", want):
+        hits = [t for t in rows if t["tabId"] == int(want)]
+    else:
+        w = want.lower()
+        hits = [t for t in rows if w in f"{t.get('title') or ''} {t.get('url') or ''}".lower()
+                and t.get("session") in (None, KEY)]
+    if not hits:
+        sys.exit(f"refused: no open web tab matches {want!r}. See `tab list`.")
+    if len(hits) > 1:
+        sys.exit(f"refused: {len(hits)} tabs match {want!r}. Attach by id:\n" + "\n".join(tab_line(t) for t in hits))
+    t = hits[0]
+    email = t["email"]
+    r = call(email, "attach", {"tabId": t["tabId"], "session": KEY, "ownerPid": owner_pid()})
+    s = load_state()
+    s.setdefault("since", time.time())
+    s["agent"] = {"email": email, "profile": profile, "tabId": t["tabId"], "group": None}
+    s["mine"] = [m for m in s.get("mine", []) if m.get("tabId") != t["tabId"]] + [{"email": email, "tabId": t["tabId"]}]
+    s["frames"] = []
+    save_state(s)
+    if r.get("woke"):
+        wait_loaded()
+    print(f"attached to the user's open tab {t['tabId']} ({email}): {here()}\n"
+          "`tab done` hands it back open. It stays where it is and is never switched to.")
+
+
+def session_tabs():
+    """This session's tabs as the extensions know them (includes adopted popups),
+    merged with the local state (which may be missing or corrupt)."""
+    s = load_state()
+    found = {}
+    emails = set(live_emails()) | {m["email"] for m in s.get("mine", [])}
+    for email in emails:
+        try:
+            for t in call(email, "list", {"session": KEY}, timeout=10, retry=False) or []:
+                found[(email, t["tabId"])] = t
+        except (ConnectionError, SystemExit):
+            pass
+    for m in s.get("mine", []):
+        found.setdefault((m["email"], m["tabId"]), {"tabId": m["tabId"]})
+    return found
+
+
+def close_mine(which="all"):
+    """Close this session's tabs in reverse order of how they were made: tab,
+    then its group (Chrome drops a group when its last tab goes), then the
+    window if /tab created it, then Chrome itself if /tab started it and no
+    windows are left in any profile."""
+    s = load_state()
+    if which == "current":
+        a = s.get("agent")
+        targets = {(a["email"], a["tabId"])} if a else set()
+    else:
+        targets = set(session_tabs())
+    closed = released = 0
+    by_email = {}
+    for email, tid in targets:
+        by_email.setdefault(email, []).append(tid)
+    for email, ids in by_email.items():
+        try:
+            r = call(email, "close", {"tabIds": ids}, timeout=30, retry=False)
+            closed += r.get("closed", 0)
+            released += r.get("released", 0)
+        except (ConnectionError, SystemExit):
+            # Closing a profile's last window unloads the profile, which can cut
+            # the link before the reply arrives. A gone link means the tabs went too.
+            if not alive(email):
+                closed += len(ids)
+    s["mine"] = [m for m in s.get("mine", []) if (m["email"], m["tabId"]) not in targets]
+    if s.get("agent") and (s["agent"]["email"], s["agent"]["tabId"]) in targets:
+        s.pop("agent")
+    save_state(s)
+    return closed, released, (quit_if_ours() if not s["mine"] else False)
+
+
+def quit_if_ours():
+    """Reverse of "Chrome wasn't running": quit Chrome only if /tab started this
+    very Chrome process and no window is open in ANY profile."""
+    try:
+        m = json.load(open(STARTED))
+    except Exception:
+        return False
+    if m.get("pid") not in chrome_pids():
+        if os.path.exists(STARTED):
+            os.remove(STARTED)          # stale: that Chrome is gone
+        return False
+    if not tabplat.quit_chrome_if_no_windows():
+        return False
+    os.remove(STARTED)
+    return True
+
+
+# ---------- main ----------
+
+def main(a):
+    if not a or a[0] in ("-h", "--help", "help"):
+        print(__doc__.strip()); return
+    cmd, rest = a[0], a[1:]
+    if cmd == "win":
+        os.execv(WIN, [WIN, *rest])
+    if cmd in ("wa", "slack") and os.path.exists(SITES):
+        os.execv(SITES, [SITES, cmd, *rest])
+    if cmd == "do":
+        for n, step in enumerate(rest, 1):
+            argv = shlex.split(step)
+            if not argv or argv[0] in ("start", "done", "cleanup", "close", "attach", "do", "win"):
+                sys.exit(f"refused: step {n} ({step!r}) can't run inside `tab do`. Nothing after it ran.")
+            print(f"> {step}", flush=True)
+            try:
+                main(argv)
+            except SystemExit as x:
+                if x.code not in (0, None):
+                    print(x.code if isinstance(x.code, str) else f"exit {x.code}", file=sys.stderr)
+                    sys.exit(f"stopped at step {n} of {len(rest)}; the rest didn't run.")
+                sys.exit(f"stopped at step {n} of {len(rest)} (a dialog is open); the rest didn't run.")
+        return
+    if cmd == "profiles":
+        for k, v in profiles().items():
+            print(f"{k:12} {v.get('name', ''):14} {v.get('user_name', '')}")
+        return
+    if cmd in ("status", "ext-status"):
+        print(f"Chrome running: {chrome_running()}")
+        for k, v in profiles().items():
+            e = v.get("user_name") or ""
+            r = alive(e) if e else None
+            print(f"{k:12} {e:40} " + (f"connected v{r.get('script') or r['version'] + ' (old build)'}, {r['windows']} window(s)" if r else "not connected"))
+        return
+    if cmd == "quit-if-ours":
+        time.sleep(3)   # let Chrome settle; the user may be opening another window
+        print("quit Chrome" if quit_if_ours() else "left Chrome running")
+        return
+    if cmd == "inspect":
+        for k, v in profiles().items():
+            e = v.get("user_name")
+            if e and alive(e):
+                print(f"{k} ({e}): {json.dumps(call(e, 'inspect'))}")
+        print(f"Chrome running: {chrome_running()}")
+        return
+    if cmd == "reload-ext":
+        for k, v in profiles().items():
+            e = v.get("user_name")
+            if e and alive(e):
+                call(e, "reload", timeout=5)
+                print(f"{k}: reloading")
+        return
+
+    opts = {"--group": None, "--color": None, "--timeout": None, "--offset": None, "--profile": None, "--nth": None, "--in": None, "--lines": None, "--max": None}
+    confirmed = "--confirmed" in rest
+    expects, args, it = [], [], iter(rest)
+    for x in it:
+        if x in ("--confirmed", "--quiet"):
+            opts[x] = True
+            continue
+        if x in opts:
+            opts[x] = next(it, None); continue
+        if x == "--expect":
+            t, _, n = next(it, "").rpartition("=")
+            if not t or not n.isdigit():
+                sys.exit("--expect takes TEXT=N")
+            expects.append((t, int(n))); continue
+        args.append(x)
+
+    if cmd == "start":
+        if len(args) < 2:
+            sys.exit("usage: tab start <profile-dir> <url>   (see profiles.md)")
+        return start(args[0], args[1], opts["--group"], opts["--color"])
+    if cmd == "list":
+        q = " ".join(args).lower()
+        rows = [t for t in all_tabs(opts["--profile"]) if q in f"{t.get('title') or ''} {t.get('url') or ''}".lower()]
+        print("\n".join(tab_line(t) for t in rows) or "(no matching web tabs in connected profiles)")
+        return
+    if cmd == "attach":
+        if not args:
+            sys.exit("usage: tab attach <tabId | text> [--profile P]   (see `tab list`)")
+        return attach(" ".join(args), opts["--profile"])
+    if cmd in ("done", "cleanup", "close"):
+        if cmd == "done" and "--keep" in args:
+            s = load_state(); a_ = s.pop("agent", None)
+            if a_:
+                s["mine"] = [m for m in s.get("mine", []) if m["tabId"] != a_["tabId"]]
+                try:
+                    call(a_["email"], "release", {"tabId": a_["tabId"]}, timeout=10, retry=False)
+                except (ConnectionError, SystemExit):
+                    pass
+            save_state(s); print("released; the tab stays open and belongs to the user now"); return
+        which = "current" if cmd == "close" and args[:1] != ["all"] else "all"
+        n, released, quit_ = close_mine(which)
+        print(f"closed {n} agent tab(s)" + (f"; handed back {released} attached tab(s), still open" if released else "") + ("; quit Chrome (it wasn't running before /tab)" if quit_ else ""))
+        return
+    if cmd == "tabs":
+        cur = load_state().get("agent", {}).get("tabId")
+        for (email, tid), t in sorted(session_tabs().items(), key=lambda kv: kv[0][1]):
+            print(f"{'*' if tid == cur else ' '} {tid}  {email}  {t.get('title', '')[:50]!r}  {t.get('url', '')[:90]}"
+                  + (f"  (opened by {t['adoptedFrom']})" if t.get("adoptedFrom") else "")
+                  + ("  (attached: the user's tab)" if t.get("borrowed") else ""))
+        return
+    if cmd == "switch":
+        tabs = session_tabs()
+        hit = [(e, t) for (e, t) in tabs if str(t) == args[0]]
+        if not hit:
+            sys.exit(f"refused: {args[0]} isn't one of this session's tabs; see `tab tabs`")
+        s = load_state(); email, tid = hit[0]
+        s["agent"] = {"email": email, "profile": None, "tabId": tid, "group": None}
+        if not any(m["tabId"] == tid for m in s.get("mine", [])):
+            s.setdefault("mine", []).append({"email": email, "tabId": tid})
+        s["frames"] = []
+        save_state(s); print(f"now acting in tab {tid}: {here()}"); return
+
+    if cmd in ("state", "find", "look", "text"):     # read-only: can't open anything, skip the focus check
+        return page_command(cmd, args, opts, confirmed, expects)
+    front_before, t0 = front_pid(), time.time()
+    try:
+        page_command(cmd, args, opts, confirmed, expects)
+    finally:
+        # Chrome can activate itself when a page opens a tab.
+        undo_chrome_focus_grab(front_before, t0, cmd)
+
+
+# Visible text of the page (and its same-origin frames), or of the elements a CSS
+# selector matches. Replaces the hand-written `eval "document.body.innerText..."`
+# agents wrote 847 times in Nov-Dec 2026.
+TEXT_JS = r"""((sel) => {
+  const docs = [document];
+  for (const f of document.querySelectorAll('iframe')) { try { if (f.contentDocument && f.contentDocument.body) docs.push(f.contentDocument); } catch (x) {} }
+  const out = [];
+  for (const d of docs) {
+    const els = sel ? [...d.querySelectorAll(sel)] : (d.body ? [d.body] : []);
+    for (const e of els) out.push(e.innerText || e.textContent || '');
+  }
+  return {n: sel ? out.length : null, text: out.join('\n')};
+})"""
+
+
+def page_text(args, opts):
+    near = None
+    if args[:1] == ["near"]:
+        near = " ".join(args[1:]).strip()
+        if not near:
+            sys.exit("usage: tab text near <words> [--lines N]")
+    elif args:
+        sys.exit("usage: tab text [near <words>] [--in <css>] [--lines N] [--max N]")
+    sel = opts.get("--in")
+    r = js(f"({TEXT_JS})({json.dumps(sel)})") or {}
+    if sel and not r.get("n"):
+        sys.exit(f"refused: nothing on the page matches {sel!r}.")
+    lines = [re.sub(r"[ \t\u00a0]+", " ", l).strip() for l in (r.get("text") or "").splitlines()]
+    lines = [l for l in lines if l]
+    cap = int(opts.get("--max") or (8000 if near else 4000))
+    if near:
+        k, want = int(opts.get("--lines") or 4), near.lower()
+        hits = [n for n, l in enumerate(lines) if want in l.lower()]
+        if not hits:
+            sys.exit(f"refused: {near!r} isn't in the page text. url: {here()}")
+        spans = []
+        for h in hits[:6]:
+            a, b = max(0, h - k), min(len(lines), h + k + 1)
+            if spans and a <= spans[-1][1]:
+                spans[-1][1] = b
+            else:
+                spans.append([a, b])
+        out = "\n--\n".join("\n".join(lines[a:b]) for a, b in spans)
+        if len(hits) > 6:
+            out += f"\n({len(hits) - 6} more hits; narrow the words)"
+    else:
+        out = "\n".join(lines)
+    if len(out) > cap:
+        out = out[:cap] + f"\n(cut at {cap} of {len(out)} chars; `--max N` or `near <words>`)"
+    print(out or "(no visible text)")
+
+
+def page_command(cmd, args, opts, confirmed, expects):
+    opts_failed = "--failed" in args
+    if opts_failed:
+        args = [a for a in args if a != "--failed"]
+    quiet = bool(opts.get("--quiet"))
+    before = None
+    if cmd in ("click", "input", "select", "upload", "hover") and args and not re.fullmatch(r"\d+", args[0]):
+        # By label alone: `click <label>`, `input <label> <text>`, `select <label> <option>`,
+        # `upload <label> <path>`, `hover <label>`. Rewritten into the indexed form, so
+        # every guard below runs on the element it resolved to.
+        if cmd in ("input", "select", "upload") and len(args) < 2:
+            sys.exit(f"usage: tab {cmd} <label> <{ {'input': 'text', 'select': 'option', 'upload': 'path'}[cmd] }>  "
+                     f"or  tab {cmd} <i> <...> <label>")
+        nth = opts.get("--nth")
+        if nth is not None and not str(nth).isdigit():
+            sys.exit("--nth takes a number (1 = the first match)")
+        label = args[0]
+        i, before = find_by_label(label, cmd, int(nth) if nth is not None else None)
+        args = [str(i), label] if cmd in ("click", "hover") else [str(i), args[1], label]
+        print(f"[{i}] matches {label!r}", flush=True)
+    if cmd == "go":
+        a_ = agent()
+        if not confirmed and any(t.get("borrowed") for t in call(a_["email"], "list", {"session": KEY}, timeout=10) or []
+                                 if t["tabId"] == a_["tabId"]):
+            sys.exit("refused: this is the user's own open tab, and `go` would leave the page they have there. "
+                     "Get their OK and add --confirmed, or use `tab start` for a new tab.")
+        r = cdp("Page.navigate", {"url": args[0]}, timeout=30)
+        if "__dialog" in r:
+            return print(dialog_notice(r["__dialog"]))
+        wait_loaded(committed=True); settle(2.0)
+        s = load_state(); s["frames"] = []; save_state(s)
+        print(f"url: {here()}")
+        report_change(None, quiet, listing=True)
+    elif cmd == "state":
+        out = full_state()
+        if "--text" in args:
+            out += "\n--- text ---\n" + (js("document.body ? document.body.innerText.slice(0, 20000) : ''") or "")
+        print(out)
+    elif cmd == "find":
+        q = " ".join(args).lower()
+        print("\n".join(l for l in full_state().splitlines() if q in l.lower() and re.match(r"^\[\d+\]", l)) or "(no match)")
+    elif cmd == "wait":
+        wait_for(" ".join(args), float(opts["--timeout"] or 15))
+    elif cmd == "net":
+        a_ = agent()
+        sub = args[0] if args else ""
+        if sub in ("start", "stop"):
+            call(a_["email"], "netStart" if sub == "start" else "netStop", {"tabId": a_["tabId"]}, timeout=10)
+            print(f"network recording {'on: act or `tab go`, then `tab net`' if sub == 'start' else 'off'}")
+            return
+        rows = call(a_["email"], "netList", {"tabId": a_["tabId"]}, timeout=10)
+        if rows is None:
+            sys.exit("refused: nothing is being recorded in this tab. Run `tab net start` first.")
+        if sub == "body":
+            hit = next((r for r in rows if r["id"] == (args[1] if len(args) > 1 else "")), None)
+            if not hit:
+                sys.exit("usage: tab net body <id>, with an id from `tab net`")
+            r = cdp("Network.getResponseBody", {"requestId": hit["id"]}, session=hit.get("sessionId"))
+            print(f"(base64) {r['body']}" if r.get("base64Encoded") else r.get("body", ""))
+            return
+        q = " ".join(args).lower()
+        for r in rows:
+            if q and q not in r["url"].lower():
+                continue
+            bad = r.get("failed") or (r.get("status") or 0) >= 400
+            if opts_failed and not bad:
+                continue
+            print(f"{r['id']}  {r['method']}  {r.get('failed') or r.get('status') or '...'}  "
+                  f"{str(r['ms']) + 'ms' if r.get('ms') is not None else '...'}  {r.get('type') or ''}  {r['url'][:140]}")
+    elif cmd == "downloads":
+        a_ = agent()
+        since = load_state().get("since", time.time()) * 1000
+        limit = float(opts["--timeout"] or 30); t0 = time.time()
+        while True:
+            items = call(a_["email"], "downloads", {"since": since}, timeout=10) or []
+            if "--wait" not in args or (items and not any(d["state"] == "in_progress" for d in items)):
+                break
+            if time.time() - t0 > limit:
+                sys.exit(f"refused: no finished download within {limit:.0f}s. See `tab downloads`.")
+            time.sleep(0.5)
+        for d in items:
+            print(f"{d['state']}  {d['bytes']} bytes  {d['filename'] or '(no name yet)'}"
+                  + (f"  error: {d['error']}" if d.get("error") else "") + f"  from {d['url'][:100]}")
+        if not items:
+            print("(no downloads since this session began)")
+    elif cmd == "click":
+        i, label = args[0], (args[1] if len(args) > 1 else "")
+        d = verify_label(i, label, "click")
+        if on_el(i, "return !!(e.disabled || e.getAttribute('aria-disabled') === 'true');"):
+            sys.exit(f"refused: element {i} ({d.split(' | ')[0][:60]}) is disabled, so clicking it would do nothing.")
+        guard_send(d, confirmed, expects)
+        verify_label(i, label, "click")
+        if before is None:
+            before = before_change(quiet)
+        print(f"clicked {d.split(' | ')[0][:60] or 'element'}", flush=True)
+        since_ms, tabs_before = time.time() * 1000, set(session_tabs())
+        aim = aim_at(i)
+        landed = False
+        if aim:
+            mouse("click", aim[0], aim[1])     # real (trusted) click through the debugger
+            try:
+                for _ in range(40):            # up to 1s for it to register
+                    time.sleep(0.025)
+                    landed = on_el(i, "return !!e.ownerDocument.defaultView.__claudeHit;")
+                    if landed:
+                        break
+                on_el(i, SHIELD_RESULT)
+            except SystemExit as x:
+                # The element went away right after the real click (a dialog's Send
+                # closes the dialog). Clicking again would be a second click; stop.
+                if "no element at index" not in str(x):
+                    raise
+                print("(the element went away after the click, so it was not clicked again)")
+                open_blocked_popups(since_ms, tabs_before)
+                print(f"now: {here()}")
+                return report_change(before, quiet)
+        if not landed:
+            on_el(i, JS_CLICK)                 # hidden tab, covered, cross-origin frame, or missed: page-level click
+        open_blocked_popups(since_ms, tabs_before)
+        print(f"now: {here()}")
+        report_change(before, quiet)
+    elif cmd == "hover":
+        i, label = args[0], (args[1] if len(args) > 1 else "")
+        verify_label(i, label, "hover")
+        if before is None:
+            before = before_change(quiet)
+        aim = aim_at(i)
+        if aim:
+            on_el(i, SHIELD_RESULT)
+            mouse("move", aim[0], aim[1])
+        on_el(i, "for (const t of ['pointerover', 'mouseover', 'pointerenter', 'mouseenter']) "
+                 "e.dispatchEvent(new MouseEvent(t, {bubbles: true, composed: true})); return 1;")
+        print("hovered")
+        if not quiet:
+            settle(1.0)
+        report_change(before, quiet)
+    elif cmd == "drag":
+        if len(args) < 3:
+            sys.exit("usage: tab drag <i> <label> <target-i | x,y | text:WORDS> [--offset dx,dy]")
+        i, label, to = args[0], args[1], args[2]
+        verify_label(i, label, "drag")
+        sid, _ = resolve(i)
+        if sid:
+            sys.exit(f"refused: element {i} is inside a frame; drag only works on the top page.")
+        if not visible_for_input():
+            sys.exit("refused: the agent tab can't take real mouse input right now, so a drag can't be done.")
+        src = on_el(i, DRAG_AIM_JS)
+        if not src:
+            sys.exit(f"refused: something covers element {i}, so pressing on it would grab the wrong thing.")
+        if re.fullmatch(r"\d+", to):
+            if resolve(to)[0]:
+                sys.exit(f"refused: target {to} is inside a frame; drag only works on the top page.")
+            dst = on_el(to, DRAG_AIM_JS.replace("e.scrollIntoView({block: 'center', inline: 'center'});", ""))
+            what = describe(to).split(" | ")[0][:60]
+        elif re.fullmatch(r"-?\d+(\.\d+)?,-?\d+(\.\d+)?", to):
+            dst = [float(v) for v in to.split(",")]
+            what = f"({to})"
+        elif to.startswith("text:") and len(to) > 5:
+            dst = js(f"({TEXT_AIM_JS})({json.dumps(to[5:])})")
+            what = repr(to[5:])
+        else:
+            sys.exit("refused: the target must be an element index, x,y in page pixels, or text:WORDS.")
+        if not dst:
+            sys.exit(f"refused: target {to!r} isn't visible on screen right now (scroll it into view first).")
+        dx, dy = 0.0, 0.0
+        off = opts["--offset"]
+        if off:
+            if not re.fullmatch(r"-?\d+(\.\d+)?,-?\d+(\.\d+)?", off):
+                sys.exit("--offset takes dx,dy in page pixels")
+            dx, dy = (float(v) for v in off.split(","))
+        x1, y1 = dst[0] + dx, dst[1] + dy
+        vw, vh = js("[innerWidth, innerHeight]")
+        if not (0 <= x1 < vw and 0 <= y1 < vh):
+            sys.exit(f"refused: the drop point ({x1:.0f},{y1:.0f}) is off screen ({vw}x{vh}).")
+        drag(src[0], src[1], x1, y1)
+        print(f"dragged {label!r} from ({src[0]:.0f},{src[1]:.0f}) to {what} at ({x1:.0f},{y1:.0f}). "
+              "Check where it landed with `tab look`.")
+    elif cmd == "input":
+        i, text, label = args[0], args[1], (args[2] if len(args) > 2 else "")
+        verify_label(i, label, "input")
+        guard_newlines(text, confirmed)
+        if "\n" in text and before is None:
+            before = before_change(quiet)
+        sid, _ = resolve(i)
+        on_el(i, """e.scrollIntoView({block: 'center'}); e.focus();
+             if (typeof e.select === 'function' && /INPUT|TEXTAREA/.test(e.tagName)) e.select();
+             else { const r = e.ownerDocument.createRange(); r.selectNodeContents(e); const s = e.ownerDocument.getSelection(); s.removeAllRanges(); s.addRange(r); }
+             return 1;""")
+        cdp("Input.dispatchKeyEvent", {"type": "rawKeyDown", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8}, session=sid)
+        cdp("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8}, session=sid)
+        type_text(text, session=sid)
+        if "\n" in text:
+            settle()
+        print(f"typed: {text}")
+        if "\n" in text:
+            report_change(before, quiet)
+    elif cmd == "select":
+        i, want, label = args[0], args[1], (args[2] if len(args) > 2 else "")
+        verify_label(i, label, "select")
+        if before is None:
+            before = before_change(quiet)
+        r = on_el(i, f"""if (e.tagName !== 'SELECT') return 'NOT_SELECT';
+             const w = {json.dumps(want)}.trim().toLowerCase();
+             const o = [...e.options].find(o => o.text.trim().toLowerCase() === w || o.value.toLowerCase() === w)
+                    || [...e.options].find(o => o.text.trim().toLowerCase().includes(w));
+             if (!o) return 'NO_OPTION:' + [...e.options].map(o => o.text.trim()).join(' | ');
+             e.value = o.value;
+             e.dispatchEvent(new Event('input', {{bubbles: true}})); e.dispatchEvent(new Event('change', {{bubbles: true}}));
+             return 'OK:' + o.text.trim();""")
+        settle(1.5)
+        if r == "NOT_SELECT":
+            sys.exit(f"refused: element {i} isn't a <select>; click it and pick the option by index instead.")
+        if str(r).startswith("NO_OPTION:"):
+            sys.exit(f"refused: no option matching {want!r}. Options: {r[10:300]}")
+        print(f"selected {r[3:]}")
+        report_change(before, quiet)
+    elif cmd == "upload":
+        i, path, label = args[0], os.path.abspath(os.path.expanduser(args[1])), (args[2] if len(args) > 2 else "")
+        if not os.path.isfile(path):
+            sys.exit(f"refused: no file at {path}")
+        verify_label(i, label, "upload")
+        sid, li = resolve(i)
+        r = cdp("Runtime.evaluate", {"expression": EL % li, "returnByValue": False}, session=sid)
+        oid = r.get("result", {}).get("objectId")
+        if not oid or on_el(i, "return e.tagName + ':' + (e.type || '');") != "INPUT:file":
+            sys.exit(f"refused: element {i} isn't a file input.")
+        cdp("DOM.setFileInputFiles", {"files": [path], "objectId": oid}, session=sid)
+        print(f"uploaded {os.path.basename(path)}")
+    elif cmd == "dialog":
+        if not args or args[0] not in ("accept", "dismiss"):
+            sys.exit("usage: tab dialog accept|dismiss [text]")
+        r = cdp("Page.handleJavaScriptDialog", {"accept": args[0] == "accept",
+                                                **({"promptText": " ".join(args[1:])} if len(args) > 1 else {})})
+        h = (r or {}).get("handled") or {}
+        print(f"{args[0]}ed the {h.get('type', '')} dialog \"{h.get('message', '')}\"")
+    elif cmd == "type":
+        text = " ".join(args)
+        guard_newlines(text, confirmed)
+        type_text(text); print(f"typed: {text}")
+    elif cmd == "keys":
+        k = " ".join(args)
+        guard_keys(k, confirmed)
+        before = before_change(quiet)
+        press(k); settle(); print(f"sent: {k}")
+        report_change(before, quiet)
+    elif cmd == "scroll":
+        px = int(args[1]) if len(args) > 1 else 800
+        js(f"window.scrollBy(0, {px if (args[:1] or ['down'])[0] == 'down' else -px})"); print("scrolled")
+    elif cmd == "eval":
+        code = " ".join(args)
+        if EVAL_DENY.search(code):
+            sys.exit("refused: that JS touches browser internals; only page-level JS is allowed")
+        print(f"result: {js(code, timeout=float(opts['--timeout'] or 25))}")
+    elif cmd == "text":
+        page_text(args, opts)
+    elif cmd == "look":
+        path = args[0] if args else f"/tmp/tab-{int(time.time())}.png"
+        r = cdp("Page.captureScreenshot", {"format": "png"}, timeout=30)
+        data = base64.b64decode(r["data"])
+        open(path, "wb").write(data)
+        print(f"saved {path} ({len(data)} bytes)")
+    else:
+        sys.exit(f"unknown command {cmd!r}; see `tab help`")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except ConnectionError as e:
+        sys.exit(f"refused: {e}. Run `tab start <profile> <url>` (it starts Chrome or the profile if needed).")

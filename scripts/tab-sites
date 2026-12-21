@@ -1,0 +1,940 @@
+#!/usr/bin/env python3
+"""tab-sites — one-command steps for WhatsApp Web and Slack web, on top of /tab.
+
+`tab wa ...` and `tab slack ...` land here (scripts/tab execs this file with the
+same environment, so the session, its tabs and its guards are the same).
+
+  tab wa open "<chat name>" [--profile P]   open the chat (exact name; "You" = message-yourself),
+                                            verify the header, print it and the last 8 messages
+  tab wa read [N]                           last N messages (default 8): time, sender, text,
+                                            attachments, status (sent/delivered/read, from the tick icon)
+  tab wa attach <path> [--caption TEXT]     stage a file (and caption) in the open chat and STOP;
+                                            prints what is staged and the exact send command
+  tab wa send --confirmed --expect "<chat name>=1" [--again]
+                                            send what `attach` staged, then wait up to 20 s for its tick
+  tab wa send --text "..." --confirmed --expect "<chat name>=1" [--again]
+                                            type one line into the open chat and send it
+  tab wa help
+
+  tab slack open <url | conversation id | "name"> [--profile P]
+                                            open the conversation, verify the header, print the last 8
+  tab slack read [N]
+  tab slack attach <path> [--text TEXT]     stage a file (and message) in the composer and STOP
+  tab slack send --confirmed --expect "<conversation name>=1" [--text "..."] [--again]
+  tab slack help
+
+Sending: every `send` needs --confirmed (only after Aadit approved that exact message to
+that exact chat) and an --expect naming the open chat ("<name>=1" is checked against the
+chat header, exactly). Other --expect TEXT=N are passed to /tab's own page check. The
+click goes through `tab click`, so guard_send, the 1 s stable-page check and the click
+shield all apply. Each send is logged to ~/.cache/claude-tab/sends.jsonl before it goes
+out; the same send within 15 minutes is refused unless --again. A send that does not
+show up once, as sent, within 20 s prints ALERT and exits 3: never retry then.
+
+Tests: TAB_SITES_WA_URL / TAB_SITES_SLACK_URL point the steps at a local fake page.
+"""
+import contextlib, importlib.machinery, importlib.util, io, json, os, re, sys, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+_loader = importlib.machinery.SourceFileLoader("tabmod", os.path.join(HERE, "tab"))
+_spec = importlib.util.spec_from_loader("tabmod", _loader)
+T = importlib.util.module_from_spec(_spec)
+_loader.exec_module(T)
+
+# =====================================================================================
+# SELECTORS — the only place site markup is named. When a site changes, fix it here.
+# Each value is a CSS selector list (first match wins). Every step that needs one fails
+# with "selector <name> (...) matched nothing" so you know which line to fix.
+# Last checked live: WhatsApp Web and Slack web, 2026-12-19.
+# =====================================================================================
+WA = {
+    "app_ready":     "#pane-side, [aria-label='Chat list']",
+    "logged_out":    "canvas[aria-label*='Scan' i], [data-testid=qrcode], div[data-ref] canvas",
+    "search_box":    "#side input, input[aria-label='Search or start a new chat']",
+    "list_rows":     "#pane-side [role=row]",                       # chats, and section headers (no title)
+    "row_title":     "[data-testid=cell-frame-title]",              # innerText: name, plus "(You)" for self
+    "row_name":      "[data-testid=cell-frame-title] span[title], span[title]",
+    "row_click":     "[role=gridcell]",
+    "header":        "#main header",
+    "header_title":  "#main header [data-testid=conversation-info-header-chat-title], #main header span[dir=auto]",
+    "header_you":    "#main header [data-testid=you-label]",
+    "msg_rows":      "#main [role=row]",
+    "msg_id":        "[data-id]",
+    "msg_pre":       "[data-pre-plain-text]",                       # "[5:57 PM, 12/10/2026] Name: "
+    "msg_text":      "[data-testid=selectable-text], span.selectable-text",
+    "msg_meta":      "[data-testid=msg-meta]",                      # time + status tick
+    "msg_status":    "[data-testid=msg-meta] [aria-label], [data-testid=msg-meta] [data-icon], [data-icon^=msg-]",
+    "msg_out":       "[data-testid=tail-out], [data-icon=tail-out], .message-out, span[aria-label='You:']",
+    "msg_in":        "[data-testid=tail-in], [data-icon=tail-in], .message-in",
+    "msg_doc":       "[data-testid*=document], [title^='Download'], [data-icon*=document], [aria-label*='.pdf' i]",
+    "msg_media":     "img[src^='blob:'], [data-testid*=image], [data-testid*=video], [data-testid*=audio], [aria-label*='Voice message' i]",
+    "compose":       "#main footer [contenteditable=true][role=textbox], #main footer [contenteditable=true]",
+    "compose_send":  "#main footer button[aria-label=Send], #main footer [role=button][aria-label=Send]",
+    "attach_btn":    "#main footer [aria-label=Attach], #main footer [title=Attach]",
+    "menu_items":    "[role=menu] [role=menuitem], [role=menu] li, [role=application] li, ul li[role=button], div[role=button]",
+    "caption":       "[contenteditable=true][aria-label*='caption' i], [contenteditable=true][aria-placeholder*='caption' i]",
+    "preview_send":  "[role=button][aria-label^=\"Send \"], [role=button][aria-label=Send], button[aria-label=Send], [data-icon=send], [data-icon*=send-filled]",
+}
+WA_TEXT = {"menu_document": "Document", "send_label": "Send", "you_alias": ("you", "me", "self", "message yourself"),
+           "sections_ok": ("chats", "contacts")}   # search sections a chat may be picked from
+WA_URL = os.environ.get("TAB_SITES_WA_URL", "https://web.whatsapp.com/")
+
+SLACK = {
+    "app_ready":     "[data-qa=message_input], [role=treeitem]",
+    "sidebar_items": "[role=treeitem][id]",                          # id = conversation id (C…, D…, G…)
+    "sidebar_name":  "[data-qa^=channel_sidebar_name_]:not([data-qa=channel_sidebar_name_you])",
+    "sidebar_you":   "[data-qa=channel_sidebar_name_you]",
+    "header":        "[data-qa=channel_name]",
+    "msg_rows":      "[role=listitem][id^=message-list_]",          # id = message-list_<unix ts>
+    "msg_sender":    "[data-qa=message_sender_name]",
+    "msg_text":      "[data-qa=message-text], .p-rich_text_section, .c-message_kit__blocks",
+    "msg_files":     "[data-qa=file_name], [data-qa=message_file_title], .c-file__title, [data-qa=file_upload_title]",
+    "msg_failed":    "[data-qa*=failed], [data-qa*=not_sent], .c-message_kit__message--failed",
+    "msg_pending":   "[data-qa*=pending], .c-message_kit__message--pending",
+    "composer_wrap": "[data-qa=message_input]",                       # walk up from here (see composer_area)
+    "composer_area": "[data-qa=wysiwyg-container], .c-wysiwyg_container, .p-message_pane_input",
+    "compose":       "[data-qa=message_input] [data-qa=texty_input], [data-qa=message_input] [role=textbox]",
+    "file_input":    "input[type=file][data-qa=file_upload], [data-qa=message_input] input[type=file]",
+    "send_btn":      "[data-qa=texty_send_button], button[aria-label='Send now']",
+    "signed_out":    "[data-qa=signin_domain_input], form[action*=signin]",
+}
+SLACK_TEXT = {"send_label": "Send now", "failed_words": ("not delivered", "couldn’t send", "couldn't send", "failed to send")}
+SLACK_BASE = os.environ.get("TAB_SITES_SLACK_URL", "https://app.slack.com")
+SLACK_TEAM = "T0AQU2PQWVA"     # DocsDocs workspace (used when no URL names one)
+
+DEFAULT_PROFILE = "Profile 34"   # profiles.md: the profile for work chats (WhatsApp, Slack)
+SENDS_LOG = os.path.expanduser(os.environ.get("TAB_SITES_SENDS_LOG", "~/.cache/claude-tab/sends.jsonl"))
+SITES_FILE = os.path.expanduser(f"~/.cache/claude-tab/sites-{re.sub(r'[^\w-]', '', T.KEY)}.json")
+SEL = {"wa": WA, "slack": SLACK}
+NAME = {"wa": "WhatsApp Web", "slack": "Slack"}
+
+
+def prefix(url):
+    return re.split(r"[#?]", url)[0].rstrip("/") if url else ""
+
+
+HOME = {"wa": prefix(WA_URL), "slack": prefix(SLACK_BASE)}
+
+
+# ---------- small helpers ----------
+
+def site_state():
+    try:
+        return json.load(open(SITES_FILE))
+    except Exception:
+        return {}
+
+
+def save_site_state(s):
+    os.makedirs(os.path.dirname(SITES_FILE), exist_ok=True)
+    tmp = SITES_FILE + f".{os.getpid()}"
+    json.dump(s, open(tmp, "w"), indent=1)
+    os.replace(tmp, SITES_FILE)
+
+
+def norm(s):
+    return re.sub(r"\s+", " ", re.sub(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]", "", s or "")).strip()
+
+
+PRELUDE = r"""
+const S = %s;
+const any = (k, r = document) => r.querySelector(S[k]);
+const one = (k, r = document) => { const e = r.querySelector(S[k]); if (!e) throw new Error('NOSEL:' + k); return e; };
+const all = (k, r = document) => [...r.querySelectorAll(S[k])];
+const norm = (s) => (s || '').replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '').replace(/\s+/g, ' ').trim();
+const vis = (e) => !!e && e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden';
+"""
+
+
+def pjs(site, body, timeout=25):
+    """Run `body` (an async function body using one/any/all) with the site's selectors.
+    A missing selector comes back as a refusal that names it."""
+    code = "(async () => {" + PRELUDE % json.dumps(SEL[site]) + body + "})()"
+    try:
+        return T.js(code, timeout=timeout)
+    except SystemExit as x:
+        m = re.search(r"NOSEL:(\w+)", str(x.code))
+        if m:
+            k = m.group(1)
+            sys.exit(f"refused: {NAME[site]} selector {k!r} ({SEL[site][k]}) matched nothing. The site may have "
+                     f"changed: fix it in the SELECTORS table at the top of {os.path.abspath(__file__)}.")
+        raise
+
+
+def wait_for(site, cond_body, timeout, what):
+    """Poll a JS condition (returns truthy when done) until it holds."""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        r = pjs(site, cond_body)
+        if r:
+            return r
+        time.sleep(0.25)
+    sys.exit(f"refused: {what} didn't happen within {timeout:.0f}s.")
+
+
+def real_click(site, locate_body, what):
+    """Trusted mouse click on the element `locate_body` returns (main page only). Refuses
+    if something else covers its centre (so a moved page can't take the click)."""
+    xy = pjs(site, f"""const e = (() => {{ {locate_body} }})();
+        e.scrollIntoView({{block: 'center', inline: 'center'}});
+        const b = e.getBoundingClientRect(), x = b.left + b.width / 2, y = b.top + b.height / 2;
+        const h = document.elementFromPoint(x, y);
+        if (!h || !(h === e || e.contains(h) || h.contains(e))) return null;
+        return [x, y];""")
+    if not xy:
+        sys.exit(f"refused: something covers {what}, so it was not clicked.")
+    for t, extra in (("mouseMoved", {}), ("mousePressed", {"button": "left", "buttons": 1, "clickCount": 1}),
+                     ("mouseReleased", {"button": "left", "buttons": 0, "clickCount": 1})):
+        T.cdp("Input.dispatchMouseEvent", {"type": t, "x": xy[0], "y": xy[1], **extra})
+    T.settle(2.0)
+
+
+def focus_box(site, key):
+    """Put the caret in the editable box `key`; trusted click if focus() alone doesn't hold."""
+    ok = pjs(site, f"const e = one({key!r}); e.focus(); return e === document.activeElement || e.contains(document.activeElement);")
+    if not ok:
+        real_click(site, f"return one({key!r});", f"the {key} box")
+        ok = pjs(site, f"const e = one({key!r}); return e === document.activeElement || e.contains(document.activeElement);")
+    if not ok:
+        sys.exit(f"refused: couldn't put the caret in the {key} box ({SEL[site][key]}); nothing was typed.")
+
+
+def box_text(site, key):
+    return norm(pjs(site, f"const e = any({key!r}); return e ? e.innerText : null;") or "")
+
+
+def clear_box(site, key):
+    """Empty an editable box we typed into, so nothing is left behind in a real chat."""
+    try:
+        pjs(site, f"""const e = one({key!r}); e.focus();
+            const r = document.createRange(); r.selectNodeContents(e);
+            const s = getSelection(); s.removeAllRanges(); s.addRange(r); return 1;""")
+        T.press("Backspace")
+        T.settle(1.0)
+    except SystemExit:
+        pass
+    left = box_text(site, key)
+    if left:
+        print(f"WARNING: could not empty the {key} box; it still holds: {left[:200]!r}. Tell the user.")
+
+
+def type_line(site, key, text):
+    if "\n" in text or "\r" in text:
+        sys.exit("refused: the text has a newline, and a newline sends on this site. Send one line.")
+    focus_box(site, key)
+    T.type_text(text)     # one line: Input.insertText only, never Enter
+    T.settle(1.0)
+    got = box_text(site, key)
+    if got != norm(text):
+        clear_box(site, key)
+        sys.exit(f"refused: the {key} box reads {got[:200]!r} after typing, not the text asked for. It was emptied; nothing was sent.")
+
+
+def use_tab(site, profile, url=None, start_ok=False):
+    """Act in this session's tab on the site: the current agent tab, else another of the
+    session's tabs on it, else (open only) a new one. Never opens a second WhatsApp Web
+    beside one the user has open (that would log theirs out of this browser)."""
+    home = HOME[site]
+    s = T.load_state()
+    a = s.get("agent")
+    if a:
+        try:
+            if T.here().startswith(home):
+                return False
+        except SystemExit:
+            pass
+    for (email, tid), t in sorted(T.session_tabs().items(), key=lambda kv: kv[0][1]):
+        if (t.get("url") or "").startswith(home):
+            s = T.load_state()
+            s["agent"] = {"email": email, "profile": None, "tabId": tid, "group": None}
+            s["frames"] = []
+            T.save_state(s)
+            return False
+    if not start_ok:
+        sys.exit(f"refused: this session has no {NAME[site]} tab. Run `tab {site} open ...` first.")
+    if site == "wa" and home.startswith("https://web.whatsapp.com"):
+        try:
+            theirs = [t for t in T.all_tabs(profile) if (t.get("url") or "").startswith(home) and not t.get("session")]
+        except SystemExit:
+            theirs = []
+        if theirs:
+            t = theirs[0]
+            sys.exit(f"refused: the user has WhatsApp Web open in tab {t['tabId']}. A second one would take over their "
+                     f"session. If they want you to use theirs: `tab attach {t['tabId']}`, then `tab wa open ...` again.")
+    T.start(profile, url or home)
+    return True
+
+
+def parse(argv, flags=("--confirmed", "--again"), opts=("--caption", "--text", "--profile", "--to")):
+    got = {f: False for f in flags}
+    got.update({o: None for o in opts})
+    got["--expect"], got["args"] = [], []
+    it = iter(argv)
+    for x in it:
+        if x in flags:
+            got[x] = True
+        elif x in opts:
+            v = next(it, None)
+            if v is None:
+                sys.exit(f"{x} needs a value")
+            got[x] = v
+        elif x == "--expect":
+            t, _, n = (next(it, "") or "").rpartition("=")
+            if not t or not n.isdigit():
+                sys.exit("--expect takes TEXT=N")
+            got["--expect"].append((t, int(n)))
+        elif x.startswith("--"):
+            sys.exit(f"unknown option {x}; see `tab {sys.argv[1]} help`")
+        else:
+            got["args"].append(x)
+    return got
+
+
+def recent_sends(site, chat, what):
+    try:
+        lines = open(SENDS_LOG).read().splitlines()[-500:]
+    except OSError:
+        return []
+    n = 0
+    for l in lines:
+        try:
+            r = json.loads(l)
+        except ValueError:
+            continue
+        if r.get("via") == "tab-sites" and r.get("site") == site and r.get("chat") == chat and r.get("what") == what \
+                and time.time() - r.get("at", 0) < 15 * 60:
+            n += -1 if r.get("refused") else 1      # a send /tab refused before clicking doesn't count
+    return n > 0
+
+
+def log_send(site, chat, what, refused=False):
+    os.makedirs(os.path.dirname(SENDS_LOG), exist_ok=True)
+    with open(SENDS_LOG, "a") as f:
+        f.write(json.dumps({"at": time.time(), "via": "tab-sites", "session": T.KEY, "site": site,
+                            "chat": chat, "what": what, **({"refused": True} if refused else {})}) + "\n")
+
+
+def send_guards(site, g, header):
+    """--confirmed first, before anything is typed or clicked; then the chat named by an
+    --expect must be the open chat, exactly. Returns the expects left for /tab's page check."""
+    if not g["--confirmed"]:
+        sys.exit("refused: sending needs --confirmed, which you may add only after Aadit approved this exact message "
+                 "to this exact chat in his own words. Nothing was typed or sent.")
+    want = [t for t, n in g["--expect"] if norm(t).casefold() == norm(header).casefold()]
+    if g["--to"]:
+        want.append(g["--to"])
+    if not want:
+        gave = ", ".join(f"{t}={n}" for t, n in g["--expect"])
+        sys.exit(f"refused: name the chat you mean with --expect \"<chat name>=1\". The open chat is {header!r}"
+                 + (f"; none of {gave!r} names it" if gave else "") + ". Nothing was typed or sent.")
+    for w in want:
+        if norm(w).casefold() != norm(header).casefold():
+            sys.exit(f"refused: you named {w!r}, but the open chat is {header!r}. Nothing was typed or sent.")
+    return [(t, n) for t, n in g["--expect"] if norm(t).casefold() != norm(header).casefold()]
+
+
+def click_send(site, locate_body, label, expects):
+    """Click the send button through `tab click` (guard_send, stable page, --expect, click
+    shield). Index found by tagging the element and looking it up in /tab's own state."""
+    T.full_state()
+    idx = pjs(site, f"const e = (() => {{ {locate_body} }})(); return (window.__claudeEls || []).indexOf(e);")
+    if idx is None or idx < 0:
+        sys.exit("refused: the send button isn't among the page's clickable elements; nothing was sent.")
+    argv = ["click", str(idx), label, "--confirmed", "--quiet"]
+    for t, n in expects:
+        argv += ["--expect", f"{t}={n}"]
+    T.main(argv)
+
+
+# ======================================= WhatsApp ========================================
+
+WA_ROW_JS = r"""
+const rowInfo = (r) => {
+  const idEl = any('msg_id', r);
+  const pre = any('msg_pre', r);
+  const p = pre ? pre.getAttribute('data-pre-plain-text') : '';
+  const m = /^\[([^,\]]+),\s*([^\]]+)\]\s*(.*?):\s*$/.exec(p || '');
+  const meta = any('msg_meta', r);
+  let status = '';
+  for (const s of all('msg_status', r)) {
+    const w = ((s.getAttribute('aria-label') || '') + ' ' + (s.getAttribute('data-icon') || '') + ' ' +
+               [...s.querySelectorAll('title')].map(t => t.textContent).join(' ')).toLowerCase();
+    if (/\bread\b|dblcheck-ack|ic-read/.test(w)) { status = 'read'; break; }
+    if (/delivered|dblcheck|ic-delivered/.test(w)) { status = 'delivered'; break; }
+    if (/pending|msg-time|clock|ic-pending/.test(w)) { status = 'pending'; break; }
+    if (/\bsent\b|msg-check|ic-sent/.test(w)) { status = 'sent'; break; }
+    if (/failed|error|ic-error/.test(w)) { status = 'failed'; break; }
+  }
+  const out = !!any('msg_out', r) || (!!status && !any('msg_in', r));
+  const texts = all('msg_text', r).map(e => norm(e.innerText)).filter(Boolean);
+  const files = [];
+  for (const d of all('msg_doc', r)) {
+    const t = d.getAttribute('title') || d.getAttribute('aria-label') || d.innerText || '';
+    const f = (/Download "?([^"]+)"?/.exec(t) || [, t])[1];
+    if (norm(f)) files.push('file: ' + norm(f).slice(0, 80));
+  }
+  if (!files.length && any('msg_media', r)) files.push('media');
+  const tm = meta ? /\d{1,2}:\d{2}(\s?[AP]M)?/i.exec(meta.innerText) : null;
+  const time = m ? m[1] : (tm ? tm[0] : '');
+  return {id: idEl ? idEl.getAttribute('data-id') : '', date: m ? m[2] : '', time, who: m ? m[3] : '',
+          out, status: out ? status : '', text: texts.join(' / ') || (texts.length || files.length ? '' : norm(r.innerText)),
+          files: [...new Set(files)], system: !pre && !meta};
+};
+"""
+
+
+def wa_header():
+    h = pjs("wa", "const h = any('header'); if (!h) return null; const t = any('header_title'); "
+                  "return {name: norm(t ? t.innerText : h.innerText.split('\\n')[0]), you: !!any('header_you')};")
+    return h
+
+
+def wa_rows(n):
+    return pjs("wa", WA_ROW_JS + f"return all('msg_rows').slice(-{int(n)}).map(rowInfo);")
+
+
+def wa_fmt(r, chat):
+    if r.get("system"):
+        return f"  · {r['text'][:160]}"
+    who = "You" if r["out"] else (r["who"] or chat)
+    body = r["text"][:300]
+    if r["files"]:
+        body = (body + " " if body else "") + "[" + ", ".join(r["files"]) + "]"
+    when = f"{r['date']} {r['time']}".strip()
+    return f"  {when:<20} {who}: {body}" + (f"  ({r['status']})" if r["status"] else "")
+
+
+def wa_ready():
+    t0 = time.time()
+    while time.time() - t0 < 40:
+        st = pjs("wa", "return any('app_ready') ? 'ready' : any('logged_out') ? 'qr' : '';")
+        if st == "ready":
+            return
+        if st == "qr":
+            sys.exit("refused: WhatsApp Web shows a QR code (not linked in this profile). Ask Aadit to link it.")
+        time.sleep(0.3)
+    sys.exit(f"refused: WhatsApp Web's chat list (selector app_ready: {WA['app_ready']}) didn't load within 40s.")
+
+
+def wa_staged():
+    """What the attach preview holds, or None: caption box present = a file is staged."""
+    return pjs("wa", "const c = any('caption'); if (!c || !vis(c)) return null; "
+                     "return {caption: norm(c.innerText), page: norm(document.body.innerText).slice(0, 4000)};")
+
+
+def wa_need_open():
+    use_tab("wa", None)
+    h = wa_header()
+    if not h:
+        sys.exit("refused: no chat is open in WhatsApp Web. Run `tab wa open \"<chat name>\"` first.")
+    want = site_state().get("wa", {}).get("chat")
+    if want and norm(want) != h["name"]:
+        sys.exit(f"refused: the open chat is now {h['name']!r}, not {want!r} (which `tab wa open` opened). "
+                 "Run `tab wa open` again.")
+    return h
+
+
+def wa_open(g):
+    if not g["args"]:
+        sys.exit('usage: tab wa open "<chat name>" [--profile P]')
+    want = norm(" ".join(g["args"]))
+    self_chat = want.casefold() in WA_TEXT["you_alias"]
+    use_tab("wa", g["--profile"] or DEFAULT_PROFILE, WA_URL, start_ok=True)
+    wa_ready()
+    h = wa_header()
+    if h and ((self_chat and h["you"]) or (not self_chat and h["name"] == want)):
+        pass                                     # already open
+    else:
+        pick = r"""
+const want = %s, selfChat = %s;
+const ok = %s;
+let section = '', hits = [], near = [];
+for (const r of all('list_rows')) {
+  const t = any('row_title', r), n = any('row_name', r);
+  if (!t && !n) { section = norm(r.innerText).toLowerCase(); continue; }
+  if (section && !ok.includes(section)) continue;
+  const name = norm(n ? (n.getAttribute('title') || n.innerText) : t.innerText);
+  const you = /\(You\)/.test(t ? t.innerText : r.innerText);
+  const hit = selfChat ? you : name === want;
+  if (hit) hits.push(r);
+  else if (name.toLowerCase().includes(want.toLowerCase())) near.push(name + (you ? ' (You)' : ''));
+  if (hit) r.setAttribute('data-agent-pick', String(hits.length));
+}
+document.querySelectorAll('[data-agent-pick]').forEach(e => { if (!hits.includes(e)) e.removeAttribute('data-agent-pick'); });
+return {n: hits.length, names: hits.map(r => norm((any('row_name', r) || r).innerText)), near: [...new Set(near)].slice(0, 12)};
+""" % (json.dumps(want), json.dumps(self_chat), json.dumps(list(WA_TEXT["sections_ok"])))
+        res = pjs("wa", pick)
+        searched = False
+        if res["n"] == 0:
+            # Not in the visible list: search for it (search text, never the message box).
+            pjs("wa", "const e = one('search_box'); const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;"
+                      f"set.call(e, {json.dumps('You' if self_chat else want)}); e.dispatchEvent(new Event('input', {{bubbles: true}})); return 1;")
+            searched = True
+            T.settle(3.0, quiet_ms=500)
+            res = pjs("wa", pick)
+        if res["n"] != 1:
+            if searched:
+                wa_clear_search()
+            if res["n"] == 0:
+                sys.exit(f"refused: no chat is named exactly {want!r}."
+                         + (" Close names: " + "; ".join(res["near"]) + "." if res["near"] else "") + " Nothing was opened.")
+            sys.exit(f"refused: {res['n']} chats are named {want!r} ({'; '.join(res['names'])}). Nothing was opened; "
+                     "tell the user which one is meant.")
+        real_click("wa", "const r = document.querySelector('[data-agent-pick=\"1\"]'); if (!r) throw new Error('NOSEL:list_rows'); "
+                         "return r.querySelector(S.row_click) || r;", f"the chat row {want!r}")
+        if searched:
+            wa_clear_search()
+        h = wait_for("wa", "const h = any('header'); if (!h) return null; const t = any('header_title'); "
+                           "return {name: norm(t ? t.innerText : h.innerText.split('\\n')[0]), you: !!any('header_you')};",
+                     10, f"the chat header ({WA['header']})")
+    if (self_chat and not h["you"]) or (not self_chat and h["name"] != want):
+        sys.exit(f"refused: the open chat's header reads {h['name']!r}, not {want!r}. Stop and tell the user.")
+    wait_for("wa", "return all('msg_rows').length > 0 || !!any('compose');", 10, "the chat's messages")
+    s = site_state(); s["wa"] = {"chat": h["name"], "self": h["you"], "tabId": T.agent()["tabId"]}; save_site_state(s)
+    print(f"chat: {h['name']}{' (You: message yourself)' if h['you'] else ''}   [header verified]")
+    for r in wa_rows(8):
+        print(wa_fmt(r, h["name"]))
+
+
+def wa_clear_search():
+    pjs("wa", "const e = any('search_box'); if (!e || !e.value) return 0; const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;"
+              "set.call(e, ''); e.dispatchEvent(new Event('input', {bubbles: true})); return 1;")
+
+
+def wa_read(g):
+    n = int(g["args"][0]) if g["args"] and g["args"][0].isdigit() else 8
+    h = wa_need_open()
+    print(f"chat: {h['name']}")
+    rows = wa_rows(n)
+    for r in rows:
+        print(wa_fmt(r, h["name"]))
+    if not rows:
+        print("  (no messages loaded)")
+
+
+# A file input WhatsApp creates on "Document" would open the Mac file picker. Catch its
+# .click() once: tag it and keep it in the page instead, so /tab can fill it.
+WA_CATCH_INPUT = r"""
+const o = HTMLInputElement.prototype.click;
+HTMLInputElement.prototype.click = function () {
+  if (this.type === 'file') {
+    this.id = 'agent-doc-input'; this.setAttribute('data-agent-doc-input', '1');
+    if (!this.isConnected) document.body.appendChild(this);
+    this.style.cssText = 'display:none';
+    HTMLInputElement.prototype.click = o;
+    return;
+  }
+  return o.call(this);
+};
+setTimeout(() => { if (HTMLInputElement.prototype.click !== o) HTMLInputElement.prototype.click = o; }, 15000);
+return 1;
+"""
+
+
+def set_file(site, selector_js, path):
+    r = T.cdp("Runtime.evaluate", {"expression": selector_js, "returnByValue": False})
+    oid = r.get("result", {}).get("objectId")
+    if not oid:
+        sys.exit("refused: the file input went away before the file could be put in it.")
+    T.cdp("DOM.setFileInputFiles", {"files": [path], "objectId": oid})
+
+
+def wa_attach(g):
+    if not g["args"]:
+        sys.exit("usage: tab wa attach <path> [--caption TEXT]")
+    path = os.path.abspath(os.path.expanduser(g["args"][0]))
+    if not os.path.isfile(path):
+        sys.exit(f"refused: no file at {path}")
+    cap = g["--caption"]
+    if cap and ("\n" in cap or "\r" in cap):
+        sys.exit("refused: the caption has a newline, which sends on WhatsApp. Use one line.")
+    h = wa_need_open()
+    if wa_staged():
+        sys.exit("refused: something is already staged in this chat (the attach preview is open). "
+                 "Send it with approval, or close the preview, before staging another.")
+    if box_text("wa", "compose"):
+        sys.exit("refused: the message box already holds text; staging a file would send it as well. Nothing was staged.")
+    pjs("wa", "document.querySelectorAll('[data-agent-doc-input]').forEach(e => e.removeAttribute('data-agent-doc-input'));" + WA_CATCH_INPUT)
+    real_click("wa", "return one('attach_btn');", "the Attach button")
+    doc = WA_TEXT["menu_document"]
+    wait_for("wa", f"return all('menu_items').some(e => vis(e) && norm(e.innerText) === {json.dumps(doc)});", 5,
+             f"the attach menu's {doc!r} item ({WA['menu_items']})")
+    real_click("wa", f"const e = all('menu_items').filter(e => vis(e) && norm(e.innerText) === {json.dumps(doc)}).pop(); "
+                     "if (!e) throw new Error('NOSEL:menu_items'); return e;", f"the {doc!r} menu item")
+    wait_for("wa", "return !!document.querySelector('[data-agent-doc-input]');", 5,
+             "catching the Document file input (WhatsApp may have changed how it opens the picker)")
+    set_file("wa", "document.querySelector('[data-agent-doc-input]')", path)
+    name = os.path.basename(path)
+    wait_for("wa", "const c = any('caption'); return !!c && vis(c);", 20, f"the attach preview's caption box ({WA['caption']})")
+    if name not in (wa_staged() or {}).get("page", ""):
+        print(f"note: the preview doesn't show the file name {name!r} as text; check `tab look` before sending.")
+    if cap:
+        type_line("wa", "caption", cap)
+    s = site_state(); s.setdefault("wa", {})["staged"] = {"file": path, "caption": cap or "", "chat": h["name"]}; save_site_state(s)
+    print(f"STAGED, not sent. chat: {h['name']}\n  file: {path}\n  caption: {cap or '(none)'}")
+    print(f"To send, only after Aadit approves exactly this:\n  tab wa send --confirmed --expect {json.dumps(h['name'] + '=1')}")
+
+
+def wa_send(g):
+    h = wa_need_open()
+    extra = send_guards("wa", g, h["name"])
+    staged = wa_staged()
+    text = g["--text"]
+    if text is not None and staged:
+        sys.exit("refused: a file is staged in the preview; send that first (without --text) or close it. Nothing was sent.")
+    if text is None and not staged:
+        sys.exit("refused: nothing is staged. Use `tab wa attach <path>` or `tab wa send --text \"...\"`. Nothing was sent.")
+    if text is not None:
+        if not text.strip():
+            sys.exit("refused: empty text.")
+        if "\n" in text or "\r" in text:
+            sys.exit("refused: the text has a newline, which sends on WhatsApp. Send one line.")
+        if box_text("wa", "compose"):
+            sys.exit("refused: the message box already holds text the user may have left; nothing was typed or sent.")
+        what = "text: " + text
+    else:
+        st = site_state().get("wa", {}).get("staged") or {}
+        if st.get("chat") and st["chat"] != h["name"]:
+            sys.exit(f"refused: the staged file was for {st['chat']!r}, but the open chat is {h['name']!r}. Nothing was sent.")
+        name = os.path.basename(st.get("file") or "")
+        if name and name not in staged["page"]:
+            sys.exit(f"refused: the preview no longer shows {name!r}. Nothing was sent; check with `tab look`.")
+        what = f"file: {name or '(unknown)'}" + (f" caption: {staged['caption']}" if staged["caption"] else "")
+    if recent_sends("wa", h["name"], what) and not g["--again"]:
+        sys.exit(f"refused: the same {what[:80]!r} went to {h['name']!r} in the last 15 minutes. Add --again only if "
+                 "Aadit asked for a second copy. Nothing was sent.")
+    before = {r["id"] for r in wa_rows(40) if r["id"]}
+    if text is not None:
+        type_line("wa", "compose", text)
+        loc = "return one('compose_send');"
+    else:
+        loc = ("const c = one('caption'); const btns = all('preview_send').filter(e => vis(e) && !e.closest('#main footer'));"
+               "if (!btns.length) throw new Error('NOSEL:preview_send');"
+               "const b = btns[btns.length - 1]; return b.closest('button,[role=button]') || b;")
+    log_send("wa", h["name"], what)
+    print(f"sending to {h['name']}: {what[:200]}")
+    try:
+        click_send("wa", loc, WA_TEXT["send_label"], extra)
+    except SystemExit as x:
+        if x.code not in (0, None):
+            log_send("wa", h["name"], what, refused=True)
+            if text is not None:
+                clear_box("wa", "compose")
+        raise
+    if text is None:
+        s = site_state(); s.get("wa", {}).pop("staged", None); save_site_state(s)
+    wa_wait_sent(h["name"], before, text, what)
+
+
+def wa_wait_sent(chat, before, text, what):
+    t0, last = time.time(), None
+    while time.time() - t0 < 20:
+        new = [r for r in wa_rows(40) if r["id"] and r["id"] not in before and r["out"]]
+        last = new
+        if len(new) > 1:
+            break
+        if new and new[0]["status"] in ("sent", "delivered", "read"):
+            r = new[0]
+            if text is not None and norm(text) not in r["text"]:
+                print(f"ALERT: the new message reads {r['text'][:200]!r}, not the text sent. Tell the user; don't retry.")
+                sys.exit(3)
+            print(f"sent once to {chat}: {wa_fmt(r, chat).strip()}")
+            return
+        time.sleep(0.4)
+    if not last:
+        print(f"ALERT: no new outgoing message showed up in {chat!r} within 20s. Don't retry; check with "
+              "`tab wa read` and tell the user.")
+    elif len(last) > 1:
+        print(f"ALERT: {len(last)} new outgoing messages appeared in {chat!r}, expected 1:")
+        for r in last:
+            print(wa_fmt(r, chat))
+    else:
+        print(f"ALERT: the message shows as {last[0]['status'] or 'no status'} after 20s, not sent/delivered: "
+              f"{wa_fmt(last[0], chat).strip()}. Don't retry; tell the user.")
+    sys.exit(3)
+
+
+# ========================================= Slack =========================================
+
+SLACK_ROW_JS = r"""
+const rowInfo = (r, prevWho) => {
+  const m = /^message-list_(\d+\.\d+)$/.exec(r.id || '');
+  if (!m || +m[1] < 1) return null;
+  const s = any('msg_sender', r);
+  const who = s ? norm(s.innerText) : prevWho;
+  const t = all('msg_text', r).map(e => norm(e.innerText)).filter(Boolean);
+  const files = [...new Set(all('msg_files', r).map(e => norm(e.innerText || e.getAttribute('aria-label'))).filter(Boolean))];
+  const txt = norm(r.innerText).toLowerCase();
+  const failed = !!any('msg_failed', r) || FAILED.some(w => txt.includes(w));
+  return {ts: m[1], who, text: t[0] || '', files, status: failed ? 'not sent' : any('msg_pending', r) ? 'pending' : 'sent'};
+};
+const rows = () => { let who = ''; const out = [];
+  for (const r of all('msg_rows')) { const i = rowInfo(r, who); if (i) { who = i.who; out.push(i); } }
+  return out; };
+""".replace("FAILED", json.dumps(list(SLACK_TEXT["failed_words"])))
+
+
+def slack_rows(n):
+    return pjs("slack", SLACK_ROW_JS + f"return rows().slice(-{int(n)});")
+
+
+def slack_fmt(r, me=None):
+    when = time.strftime("%m/%d %I:%M %p", time.localtime(float(r["ts"])))
+    body = r["text"][:300]
+    if r["files"]:
+        body = (body + " " if body else "") + "[" + ", ".join("file: " + f[:80] for f in r["files"]) + "]"
+    return f"  {when:<15} {r['who'] or '?'}: {body}" + (f"  ({r['status']})" if r["status"] != "sent" else "")
+
+
+def slack_header():
+    return norm(pjs("slack", "const h = any('header'); return h ? h.innerText : null;") or "")
+
+
+def slack_ready():
+    t0 = time.time()
+    while time.time() - t0 < 40:
+        st = pjs("slack", "return any('signed_out') ? 'out' : any('app_ready') ? 'ready' : '';")
+        if st == "ready":
+            return
+        if st == "out" or re.search(r"signin|/ssb/", T.here()):
+            sys.exit("refused: Slack shows a sign-in page in this profile. Ask Aadit to sign in.")
+        time.sleep(0.3)
+    sys.exit(f"refused: Slack (selector app_ready: {SLACK['app_ready']}) didn't load within 40s.")
+
+
+def slack_url(team, cid):
+    return f"{SLACK_BASE.rstrip('/')}/client/{team}/{cid}"
+
+
+def slack_open(g):
+    if not g["args"]:
+        sys.exit('usage: tab slack open <url | conversation id | "name"> [--profile P]')
+    arg = " ".join(g["args"]).strip()
+    m = re.search(r"/client/(T\w+)/([CDG][A-Z0-9]+)", arg)
+    cid = m.group(2) if m else (arg if re.fullmatch(r"[CDG][A-Z0-9]{8,}", arg) else None)
+    team = m.group(1) if m else None
+    want = None if cid else norm(arg).lstrip("#")
+    started = use_tab("slack", g["--profile"] or DEFAULT_PROFILE,
+                      slack_url(team or SLACK_TEAM, cid) if cid else slack_url(team or SLACK_TEAM, ""), start_ok=True)
+    slack_ready()
+    if not team:
+        mm = re.search(r"/client/(T\w+)", T.here())
+        team = mm.group(1) if mm else SLACK_TEAM
+    if want:
+        res = pjs("slack", r"""
+const want = %s.toLowerCase(); const hits = [], near = [];
+for (const it of all('sidebar_items')) {
+  const n = any('sidebar_name', it); if (!n) continue;
+  const you = any('sidebar_you', it);
+  let name = n.textContent; if (you && n.contains(you)) name = name.slice(0, name.length - you.textContent.length);
+  name = norm(name);
+  if (name.toLowerCase() === want || name.toLowerCase() === want.replace(/\s*\(you\)$/, '')) hits.push({id: it.id, name});
+  else if (name.toLowerCase().includes(want)) near.push(name);
+}
+return {hits, near: near.slice(0, 12)};
+""" % json.dumps(want))
+        if len(res["hits"]) != 1:
+            if not res["hits"]:
+                sys.exit(f"refused: no conversation in the sidebar is named exactly {want!r}."
+                         + (" Close names: " + "; ".join(res["near"]) + "." if res["near"] else "")
+                         + " Pass its URL or id instead. Nothing was opened.")
+            sys.exit(f"refused: {len(res['hits'])} sidebar conversations are named {want!r} "
+                     f"({'; '.join(h['id'] for h in res['hits'])}). Pass the id. Nothing was opened.")
+        cid, want_name = res["hits"][0]["id"], res["hits"][0]["name"]
+    else:
+        want_name = None
+    if f"/{cid}" not in T.here():
+        clicked = False
+        if pjs("slack", f"return !!document.getElementById({json.dumps(cid)});"):
+            real_click("slack", f"const e = document.getElementById({json.dumps(cid)}); return e.querySelector('a,[role=link]') || e;",
+                       f"the sidebar row {cid}")
+            clicked = True
+        if not clicked or not wait_quiet_for_url(cid):
+            T.cdp("Page.navigate", {"url": slack_url(team, cid)})
+            T.wait_loaded(committed=True)
+            slack_ready()
+    wait_for("slack", "return !!any('header') && !!any('compose');", 20, f"the conversation header ({SLACK['header']})")
+    h = slack_header()
+    if want_name and norm(h).casefold() != norm(want_name).casefold():
+        sys.exit(f"refused: the header reads {h!r}, not {want_name!r}. Stop and tell the user.")
+    s = site_state(); s["slack"] = {"chat": h, "id": cid, "team": team, "tabId": T.agent()["tabId"]}; save_site_state(s)
+    print(f"conversation: {h} ({cid})   [header verified]")
+    rows = slack_rows(8)
+    for r in rows:
+        print(slack_fmt(r))
+    if not rows:
+        print("  (no messages loaded)")
+
+
+def wait_quiet_for_url(cid, timeout=8):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if f"/{cid}" in T.here():
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def slack_need_open():
+    use_tab("slack", None)
+    st = site_state().get("slack", {})
+    h = slack_header()
+    if not h or not pjs("slack", "return !!any('compose');"):
+        sys.exit("refused: no conversation is open in Slack. Run `tab slack open ...` first.")
+    if st.get("chat") and (norm(st["chat"]) != h or (st.get("id") and f"/{st['id']}" not in T.here())):
+        sys.exit(f"refused: the open conversation is now {h!r}, not {st['chat']!r} (which `tab slack open` opened). "
+                 "Run `tab slack open` again.")
+    return h
+
+
+def slack_send_enabled():
+    return pjs("slack", "const b = any('send_btn'); return !!b && !(b.disabled || b.getAttribute('aria-disabled') === 'true');")
+
+
+def slack_composer_text():
+    return norm(pjs("slack", "const w = any('composer_wrap'); if (!w) return ''; "
+                             "const a = w.closest(S.composer_area) || w.parentElement.parentElement || w; return a.innerText;") or "")
+
+
+def slack_read(g):
+    n = int(g["args"][0]) if g["args"] and g["args"][0].isdigit() else 8
+    h = slack_need_open()
+    print(f"conversation: {h}")
+    rows = slack_rows(n)
+    for r in rows:
+        print(slack_fmt(r))
+    if not rows:
+        print("  (no messages loaded)")
+
+
+def slack_attach(g):
+    if not g["args"]:
+        sys.exit("usage: tab slack attach <path> [--text TEXT]")
+    path = os.path.abspath(os.path.expanduser(g["args"][0]))
+    if not os.path.isfile(path):
+        sys.exit(f"refused: no file at {path}")
+    text = g["--text"]
+    if text and ("\n" in text or "\r" in text):
+        sys.exit("refused: the text has a newline, which posts on Slack. Use one line.")
+    h = slack_need_open()
+    if slack_send_enabled():
+        sys.exit("refused: the composer already holds something (Send now is enabled): a draft or an earlier file. "
+                 "Nothing was staged.")
+    one = SLACK["file_input"]
+    pjs("slack", "one('file_input'); return 1;")
+    set_file("slack", f"document.querySelector({json.dumps(one)})", path)
+    name = os.path.basename(path)
+    wait_for("slack", f"const w = any('composer_wrap'); const a = w && (w.closest(S.composer_area) || w.parentElement.parentElement);"
+                      f"return !!a && a.innerText.includes({json.dumps(name)});", 30,
+             f"the file chip {name!r} in the composer ({SLACK['composer_area']})")
+    if text:
+        type_line("slack", "compose", text)
+    s = site_state(); s.setdefault("slack", {})["staged"] = {"file": path, "text": text or "", "chat": h}; save_site_state(s)
+    print(f"STAGED, not sent. conversation: {h}\n  file: {path}\n  message: {text or '(none)'}")
+    print(f"To send, only after Aadit approves exactly this:\n  tab slack send --confirmed --expect {json.dumps(h + '=1')}")
+
+
+def slack_send(g):
+    h = slack_need_open()
+    extra = send_guards("slack", g, h)
+    text = g["--text"]
+    st = site_state().get("slack", {}).get("staged") or {}
+    loaded = slack_send_enabled()
+    if text is not None:
+        if loaded:
+            sys.exit("refused: the composer already holds something (a draft or a staged file); nothing was typed or sent.")
+        if not text.strip():
+            sys.exit("refused: empty text.")
+        if "\n" in text or "\r" in text:
+            sys.exit("refused: the text has a newline, which posts on Slack. Send one line.")
+        what = "text: " + text
+    else:
+        if not loaded or not st:
+            sys.exit("refused: nothing is staged. Use `tab slack attach <path>` or `tab slack send --text \"...\"`. Nothing was sent.")
+        if st.get("chat") and st["chat"] != h:
+            sys.exit(f"refused: the staged file was for {st['chat']!r}, but the open conversation is {h!r}. Nothing was sent.")
+        name = os.path.basename(st["file"])
+        if name not in slack_composer_text():
+            sys.exit(f"refused: the composer no longer shows {name!r}. Nothing was sent.")
+        what = f"file: {name}" + (f" text: {st['text']}" if st.get("text") else "")
+    if recent_sends("slack", h, what) and not g["--again"]:
+        sys.exit(f"refused: the same {what[:80]!r} went to {h!r} in the last 15 minutes. Add --again only if "
+                 "Aadit asked for a second copy. Nothing was sent.")
+    before = {r["ts"] for r in slack_rows(60)}
+    if text is not None:
+        type_line("slack", "compose", text)
+    log_send("slack", h, what)
+    print(f"posting to {h}: {what[:200]}")
+    try:
+        click_send("slack", "return one('send_btn');", SLACK_TEXT["send_label"], extra)
+    except SystemExit as x:
+        if x.code not in (0, None):
+            log_send("slack", h, what, refused=True)
+            if text is not None:
+                clear_box("slack", "compose")
+        raise
+    if text is None:
+        s = site_state(); s.get("slack", {}).pop("staged", None); save_site_state(s)
+    want = norm(text) if text is not None else os.path.basename(st["file"])
+    t0, new = time.time(), []
+    while time.time() - t0 < 20:
+        new = [r for r in slack_rows(60) if r["ts"] not in before]
+        mine = [r for r in new if want in r["text"] or any(want in f for f in r["files"])]
+        if len(mine) == 1 and mine[0]["status"] == "sent" and len(new) == 1:
+            print(f"posted once to {h}: {slack_fmt(mine[0]).strip()}  (Slack shows no delivery ticks; in the list, not failed)")
+            return
+        if len(mine) > 1 or any(r["status"] == "not sent" for r in new):
+            break
+        time.sleep(0.4)
+    print(f"ALERT: expected exactly one new message in {h!r} containing {want[:80]!r}, as sent; found:")
+    for r in new:
+        print(slack_fmt(r))
+    if not new:
+        print("  (no new message in 20s)")
+    print("Don't retry; check with `tab slack read` and tell the user.")
+    sys.exit(3)
+
+
+# ========================================= main ==========================================
+
+def site_help(site):
+    out, keep = [], False
+    for l in __doc__.splitlines():
+        s = l.strip()
+        if s.startswith("tab "):
+            keep = s.startswith(f"tab {site} ")
+        elif not s:
+            keep = False
+        if keep:
+            out.append(l)
+    print("\n".join(out))
+    print("\nSending needs --confirmed (Aadit's approval of that exact message to that chat) and "
+          "--expect \"<chat name>=1\".\nSelectors: the table at the top of " + os.path.abspath(__file__))
+
+
+CMDS = {"wa": {"open": wa_open, "read": wa_read, "attach": wa_attach, "send": wa_send},
+        "slack": {"open": slack_open, "read": slack_read, "attach": slack_attach, "send": slack_send}}
+
+
+def main(argv):
+    if not argv or argv[0] not in CMDS:
+        sys.exit("usage: tab wa ... | tab slack ...   (tab wa help, tab slack help)")
+    site, rest = argv[0], argv[1:]
+    if not rest or rest[0] in ("help", "-h", "--help"):
+        return site_help(site)
+    sub = rest[0]
+    if sub not in CMDS[site]:
+        sys.exit(f"unknown step {sub!r}; see `tab {site} help`")
+    g = parse(rest[1:])
+    front, t0 = T.front_pid(), time.time()
+    try:
+        CMDS[site][sub](g)
+    finally:
+        T.undo_chrome_focus_grab(front, t0, f"{site} {sub}")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except ConnectionError as e:
+        sys.exit(f"refused: {e}. Run `tab {sys.argv[1] if len(sys.argv) > 1 else 'wa'} open ...` (it starts Chrome if needed).")

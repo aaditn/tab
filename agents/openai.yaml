@@ -1,0 +1,6 @@
+interface:
+  display_name: "Tab"
+  short_description: "Shared profile-aware browser tab automation"
+  default_prompt: "Use $tab to work in the correct browser profile and tab."
+policy:
+  allow_implicit_invocation: true

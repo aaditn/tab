@@ -1,0 +1,11 @@
+*.bak*
+*.disabled
+__pycache__/
+tests/stress/results*.json
+tests/stress/shot.png
+.DS_Store
+profiles.md
+native/run-host
+native/run-host.bat
+scripts/tab.cmd
+tests/stress/fake/

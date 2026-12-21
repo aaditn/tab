@@ -1,0 +1,919 @@
+#!/usr/bin/env python3
+"""tab win: native Mac app windows for /tab, driven through the local app
+automation daemon, in the background. Run as `tab win <cmd> ...` (the main
+`tab` script forwards here). Split out of the old remote-debugging `tab` on
+2026-09-28; nothing in here touches Chrome.
+"""
+import fcntl, signal, json, os, re, subprocess, sys, time
+
+AGENT_KEY = (os.environ.get("TAB_AGENT") or os.environ.get("CLAUDE_CODE_SESSION_ID")
+             or (os.environ.get("CODEX_THREAD_ID") and f"codex-{os.environ['CODEX_THREAD_ID']}")
+             or (os.environ.get("CLAUDE_PID") and f"pid{os.environ['CLAUDE_PID']}") or "")
+STATE_FILE = os.path.expanduser(f"~/.cache/claude-tab/win-{re.sub(r'[^\w-]', '', AGENT_KEY) or 'default'}.json")
+LOCK_TIMEOUT = float(os.environ.get("TAB_LOCK_TIMEOUT", "120"))
+HOLD_LIMIT = float(os.environ.get("TAB_HOLD_LIMIT", "90"))
+SENDLIKE = re.compile(r"\bsend\b|\bsubmit\b|\bpost\b|\bpublish\b|\bpay\b|\bpurchase\b|place order|"
+                      r"\bdelete\b|\bremove\b|\breply\b|\bforward\b|\bapply\b|\bbook\b|\bcheckout\b", re.I)
+
+
+def hold_limit(seconds=None):
+    """Abort this command (releasing its lock) if it runs past the hold limit."""
+    def stop(*_):
+        sys.exit(f"aborted: this command ran over {HOLD_LIMIT if seconds is None else seconds:.0f}s while holding "
+                 "the window lock, so it was stopped to keep other sessions unblocked. What it already did "
+                 "stays done; check with `tab win state` before retrying.")
+    signal.signal(signal.SIGALRM, stop)
+    signal.setitimer(signal.ITIMER_REAL, HOLD_LIMIT if seconds is None else seconds)
+
+
+def load_state():
+    try:
+        return json.load(open(STATE_FILE))
+    except Exception:
+        return {}
+
+
+def save_state(s):
+    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+    json.dump(s, open(STATE_FILE, "w"), indent=2)
+
+
+# ---------- native app windows (tab win ...) ----------
+# Native macOS apps, driven through the cua-driver daemon: accessibility (AX)
+# actions posted to the app's own process, in the background, with no focus
+# steal. Same rules as browser tabs:
+#   * each session claims its own window; no other session can act in it
+#     (claims live in ~/.cache/claude-tab/windows.json, keyed per session);
+#   * every command holds win.lock from its fresh snapshot to its last action,
+#     because cua-driver keeps ONE element-index cache per window for everyone;
+#   * every command re-checks the window still exists and the process is still
+#     the same app, and refuses otherwise;
+#   * elements are always resolved by text in a fresh snapshot (never an old
+#     index); sends need --confirmed; Chrome is refused (use `tab start`);
+#   * clicks and `type` are AX calls aimed at one element of the claimed
+#     window. Keys, shortcuts, scrolling and menu-bar clicks go to whichever
+#     window the app has focused, which can't be aimed or checked
+#     (2026-09-26: key presses meant for one TextEdit window landed in
+#     another), so they only run when the claimed window is the app's ONLY
+#     titled window, and refuse otherwise.
+
+WIN_LOCK_FILE = os.path.expanduser("~/.cache/claude-tab/win.lock")
+WIN_CLAIMS = os.path.expanduser("~/.cache/claude-tab/windows.json")
+WIN_MESSAGING = re.compile(r"whatsapp|/messages\.app|slack|discord|telegram|signal|/mail\.app|"
+                           r"microsoft teams|messenger|outlook|wechat|line\.app|skype|zoom", re.I)
+WIN_CHROME = re.compile(r"google chrome|com\.google\.chrome", re.I)
+WIN_SENDLIKE = re.compile(SENDLIKE.pattern + r"|sendbutton", re.I)
+_win_lock_fd = None
+
+
+def win_lock():
+    global _win_lock_fd
+    if _win_lock_fd is not None:
+        return
+    os.makedirs(os.path.dirname(WIN_LOCK_FILE), exist_ok=True)
+    fd = os.open(WIN_LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o600)
+    deadline = time.time() + LOCK_TIMEOUT
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.time() >= deadline:
+                sys.exit(f"refused: another session held {WIN_LOCK_FILE} for {LOCK_TIMEOUT:.0f}s. Nothing was done.")
+            time.sleep(0.02)
+    _win_lock_fd = fd
+    hold_limit()
+
+
+CUA_SOCK = os.path.expanduser("~/Library/Caches/cua-driver/cua-driver.sock")
+_cua_conn = None   # one daemon connection per `tab win` process
+TRACE = os.environ.get("TAB_WIN_TRACE")
+T_START = time.time()
+
+
+def _cua_sock(tool, args, timeout):
+    """The call over the daemon's socket (line-delimited JSON), or None if the
+    socket can't be reached. Only a failure to CONNECT returns None: once a
+    request is sent, any error exits, because falling back would run the
+    action a second time."""
+    global _cua_conn
+    import socket
+    if os.environ.get("TAB_WIN_SOCKET") == "0":
+        return None
+    if _cua_conn is None:
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(5)
+            s.connect(CUA_SOCK)
+        except OSError:
+            return None
+        _cua_conn = (s, s.makefile("rb"))
+    s, f = _cua_conn
+    s.settimeout(timeout)
+    try:
+        s.sendall((json.dumps({"method": "call", "name": tool, "args": args}) + "\n").encode())
+        line = f.readline()
+    except socket.timeout:
+        sys.exit(f"cua-driver {tool} timed out after {timeout}s. Not retrying; check `tab win state`.")
+    except OSError as e:
+        sys.exit(f"cua-driver {tool}: the daemon connection broke ({e}). Not retrying; check `tab win state`.")
+    if not line:
+        sys.exit(f"cua-driver {tool}: the daemon closed the connection. Not retrying; check `tab win state`.")
+    r = json.loads(line)
+    if TRACE:
+        print(f"[trace] {tool} -> {line[:600]!r}", file=sys.stderr)
+    if not r.get("ok"):
+        sys.exit(f"cua-driver {tool} failed: {str(r.get('error'))[:400]}")
+    return r.get("result")
+
+
+def cua(tool, args, timeout=60):
+    """One cua-driver call; exits (refusing) on any error."""
+    t0 = time.time()
+    r = _cua_sock(tool, args, timeout)
+    if r is not None:
+        if TRACE:
+            print(f"[trace] {tool} socket {time.time() - t0:.3f}s (at {time.time() - T_START:.2f}s)", file=sys.stderr)
+        # The daemon wraps an MCP tool result: {"payload": {"content": [...],
+        # "structuredContent": {...}}}. Return what `cua-driver call` prints:
+        # the structured JSON when there is one, else the text.
+        p = r.get("payload", r) if isinstance(r, dict) else r
+        if TRACE and isinstance(p, dict):
+            print(f"[trace] {tool} payload keys {sorted(p)}", file=sys.stderr)
+        if isinstance(p, dict) and p.get("isError"):
+            sys.exit(f"cua-driver {tool} failed: {json.dumps(p.get('content'))[:400]}")
+        if isinstance(p, dict) and isinstance(p.get("structuredContent"), dict):
+            return json.dumps(p["structuredContent"])
+        if isinstance(p, dict) and isinstance(p.get("content"), list):
+            return "\n".join(c.get("text", "") for c in p["content"] if c.get("type") == "text")
+        return p if isinstance(p, str) else json.dumps(p)
+    try:
+        p = subprocess.run(["cua-driver", "call", tool, json.dumps(args)], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        sys.exit(f"cua-driver {tool} timed out after {timeout}s")
+    if p.returncode != 0:
+        sys.exit(f"cua-driver {tool} failed: {(p.stderr or p.stdout).strip()[:400]}")
+    return p.stdout
+
+
+def cua_json(tool, args):
+    try:
+        return json.loads(cua(tool, args))
+    except json.JSONDecodeError:
+        sys.exit(f"could not parse cua-driver {tool} output")
+
+
+def proc_path(pid):
+    """Executable path of pid, or '' if it's gone."""
+    return subprocess.run(["ps", "-p", str(pid), "-o", "comm="], capture_output=True, text=True).stdout.strip()
+
+
+def owner_alive(claim):
+    pid = claim.get("owner_pid")
+    if not pid:
+        return True   # no Claude PID recorded: only `tab win done` or the window closing frees it
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (ProcessLookupError, ValueError):
+        return False
+    except PermissionError:
+        return True
+
+
+def load_claims():
+    try:
+        return json.load(open(WIN_CLAIMS))
+    except Exception:
+        return {}
+
+
+def save_claims(c):
+    os.makedirs(os.path.dirname(WIN_CLAIMS), exist_ok=True)
+    tmp = WIN_CLAIMS + f".{os.getpid()}"
+    json.dump(c, open(tmp, "w"), indent=2)
+    os.replace(tmp, WIN_CLAIMS)
+
+
+def app_windows(pid):
+    return [w for w in cua_json("list_windows", {"pid": pid}).get("windows", [])
+            if w.get("pid") == pid and w.get("layer", 0) == 0]
+
+
+def win_cursor():
+    """The daemon's agent cursor makes every click wait for it: 2-3s a click
+    with it on, 1.2s off, whatever its glide and dwell are set to (measured
+    2026-10-28). Off unless TAB_WIN_CURSOR=1. Not saved by the daemon, so
+    every command sets it (a ~5ms call)."""
+    cua("set_agent_cursor_enabled", {"enabled": os.environ.get("TAB_WIN_CURSOR") == "1"})
+
+
+def win_pin():
+    """This session's pinned window, verified: same app process, window still open,
+    claim still ours. Takes win.lock first; held until the command exits."""
+    win_lock()
+    w = load_state().get("win")
+    if not w:
+        sys.exit("refused: no window claimed by this session; run `tab win start <app> [--title T]` first")
+    if proc_path(w["pid"]) != w["exe"]:
+        sys.exit(f"refused: {w['app']} (pid {w['pid']}) is no longer running as the same app. Nothing was done. "
+                 "Run `tab win start` again.")
+    ids = {x["window_id"]: x for x in app_windows(w["pid"])}
+    if w["window_id"] not in ids:
+        sys.exit(f"refused: the claimed window {w['title']!r} of {w['app']} was closed. Nothing was done. "
+                 "Run `tab win start` again.")
+    claim = load_claims().get(f"{w['pid']}:{w['window_id']}")
+    if not claim or claim.get("owner") != AGENT_KEY:
+        sys.exit(f"refused: window {w['title']!r} of {w['app']} isn't claimed by this session any more. Nothing was done.")
+    w["now"] = ids[w["window_id"]]
+    win_cursor()
+    # The window server can list a window for a while after the app closed it;
+    # the app's own AX tree is what clicks act on, so the window must be there.
+    w["_tree"] = win_tree(w)
+    if not re.search(r"^\s*- (?:\[\d+\] )?AXWindow\b", w["_tree"], re.M):
+        sys.exit(f"refused: the claimed window {w['title']!r} of {w['app']} was closed. Nothing was done. "
+                 "Run `tab win start` again.")
+    return w
+
+
+def win_tree(w):
+    if "_tree" in w:   # the snapshot win_pin just took under the lock
+        return w.pop("_tree")
+    out = cua_json("get_window_state", {"pid": w["pid"], "window_id": w["window_id"]})
+    if out.get("pid") not in (None, w["pid"]):
+        sys.exit("refused: cua-driver answered for another process. Nothing was done.")
+    return out.get("tree_markdown", "")
+
+
+def win_elements(tree):
+    """[(index, descriptor, in_menu_bar)] with multi-line values joined, help/actions dropped."""
+    entries, stack = [], []   # stack: (indent, role line) of ancestors
+    for line in tree.splitlines():
+        m = re.match(r"(\s*)- (?:\[(\d+)\] )?(.*)", line)
+        if not m:
+            if entries:
+                entries[-1][1] += " " + line.strip()
+            continue
+        indent = len(m.group(1))
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        in_menu = any(r.startswith("AXMenuBar") for _, r in stack) or m.group(3).startswith("AXMenuBar")
+        stack.append((indent, m.group(3)))
+        entries.append([int(m.group(2)) if m.group(2) else None, m.group(3), in_menu])
+    out = []
+    for i, d, menu in entries:
+        if i is None:
+            continue
+        d = re.split(r"\s(?:help=|actions=)", d)[0].replace("‎", "").replace("‪", "")
+        out.append((i, d, menu))
+    return out
+
+
+def win_resolve(tree, text):
+    if ">>" in text:   # "Anchor text>>Target": the first Target after the ONE element matching Anchor (e.g. a row's "More options")
+        anchor, target = (s.strip() for s in text.split(">>", 1))
+        els = win_elements(tree)
+        a = [k for k, e in enumerate(els) if anchor.lower() in e[1].lower()]
+        if len(a) != 1:
+            sys.exit(f"refused: {len(a)} elements match anchor {anchor!r}; need exactly 1.")
+        after = [e for e in els[a[0] + 1:a[0] + 15] if target.lower() in e[1].lower()]
+        if not after:
+            sys.exit(f"refused: no {target!r} within 15 elements after {anchor!r}.")
+        return after[0]
+    hits =[e for e in win_elements(tree) if text.lower() in e[1].lower()]
+    if len(hits) != 1:
+        listing = "\n".join(f"  [{i}] {d[:160]}" for i, d, _ in hits[:15]) or "  (none)"
+        sys.exit(f"refused: {len(hits)} elements match {text!r}; need exactly 1. Make the text more specific "
+                 f"(e.g. include id=...).\n{listing}")
+    return hits[0]
+
+
+def win_only(w, what):
+    """Refuse unless the claimed window is the app's only titled window. Keys,
+    shortcuts, scrolling and menus go to the app's focused window, which can't
+    be aimed or verified; with one window there's nowhere else for them to go.
+    (Untitled windows are open menus, popups and panels.)"""
+    others = []
+    for x in app_windows(w["pid"]):
+        if not x.get("title") or x["window_id"] == w["window_id"]:
+            continue
+        # WindowServer may retain a closed window. Apply the same live AX
+        # check as win_pin; never ignore a window whose AX tree still exists.
+        tree = win_tree({"pid": w["pid"], "window_id": x["window_id"]})
+        if re.search(r"^\s*- (?:\[\d+\] )?AXWindow\b", tree, re.M):
+            others.append(x)
+    if others:
+        names = ", ".join(repr(x["title"]) for x in others[:4])
+        sys.exit(f"refused: {what} goes to whichever {w['app']} window has focus, and {w['app']} has other "
+                 f"windows open ({names}). Nothing was sent. Use `tab win click` / `tab win type` (aimed at one "
+                 "element), or ask the user to close the other windows.")
+
+
+def _shape(tree):
+    return re.sub(r"\[\d+\]", "[]", tree)
+
+
+def win_stable(w, expects, gap=0.25, limit=4.0):
+    """The window's tree once two snapshots `gap` apart agree (was a fixed 1s
+    wait), with every --expect count right in both."""
+    a, end = win_tree(w), time.time() + limit
+    while True:
+        time.sleep(gap)
+        b = win_tree(w)
+        if _shape(a) == _shape(b):
+            for text, n in expects:
+                for t in (a, b):
+                    if t.count(text) != n:
+                        sys.exit(f"refused: expected {n} × {text!r} on screen, found {t.count(text)}. Nothing was clicked.")
+            return b
+        if time.time() >= end:
+            sys.exit(f"refused: the window kept changing for {limit:.0f}s. Nothing was clicked. Tell the user.")
+        a = b
+
+
+def win_settle(w, before, done=None, limit=1.0, gap=0.1):
+    """Poll the tree after an action until it differs from `before` (or `done`
+    says so), instead of a fixed sleep. Returns the last tree seen."""
+    end = time.time() + limit
+    while True:
+        t = win_tree(w)
+        if (done(t) if done else _shape(t) != _shape(before)) or time.time() >= end:
+            return t
+        time.sleep(gap)
+
+
+def find_app(name):
+    """(bundle_id, name, pid or 0) for an app name or bundle id; Chrome refused."""
+    apps = cua_json("list_apps", {}).get("apps", [])
+    want = name.lower()
+    hits = [a for a in apps if (a.get("bundle_id") or "").lower() == want] or \
+           [a for a in apps if (a.get("name") or "").lower() == want]
+    if not hits:
+        sys.exit(f"unknown app {name!r}; use its name as shown in /Applications or its bundle id")
+    running = [a for a in hits if a.get("running")]
+    if len(running) > 1:
+        sys.exit(f"refused: {len(running)} running copies of {name!r} (pids "
+                 f"{', '.join(str(a['pid']) for a in running)}); can't tell which one to drive.")
+    a = (running or hits)[0]
+    if WIN_CHROME.search(f"{a.get('bundle_id')} {a.get('name')}"):
+        sys.exit("refused: Chrome is driven through `tab start <profile> <url>` (background tabs in the "
+                 "user's logged-in profiles), never as a native window.")
+    return a.get("bundle_id"), a.get("name"), a.get("pid") or 0
+
+
+def win_start(app, title=None, open_path=None):
+    win_lock()
+    st = subprocess.run(["cua-driver", "status"], capture_output=True, text=True).stdout
+    if "is running" not in st:   # daemon (with the agent cursor) runs under CuaDriver.app for its permissions
+        p = subprocess.run([os.path.expanduser("~/.claude/skills/window/scripts/start")], capture_output=True, text=True)
+        if p.returncode or "is running" not in subprocess.run(["cua-driver", "status"], capture_output=True, text=True).stdout:
+            sys.exit(f"refused: the cua-driver daemon didn't start ({(p.stdout + p.stderr).strip()[-300:]}). "
+                     "Check Accessibility and Screen Recording for CuaDriver in System Settings.")
+    win_cursor()
+    bundle, name, pid = find_app(app)
+    if not pid or open_path:
+        args = {"bundle_id": bundle} if bundle else {"name": name}
+        if open_path:
+            args["urls"] = ["file://" + os.path.abspath(os.path.expanduser(open_path))]
+            title = title or os.path.basename(open_path)
+        pid = cua_json("launch_app", args).get("pid")
+    if not pid:
+        sys.exit(f"refused: {name} didn't start. Nothing was claimed.")
+    exe = proc_path(pid)
+    if WIN_CHROME.search(exe):
+        sys.exit("refused: that process is Chrome; use `tab start`.")
+    # Poll for the window instead of a fixed wait after launch.
+    ws, end = [x for x in app_windows(pid) if x.get("title")], time.time() + 4
+    while time.time() < end:
+        if ws and (not title or any(title.lower() in x["title"].lower() for x in ws)):
+            break
+        time.sleep(0.1)
+        ws = [x for x in app_windows(pid) if x.get("title")]
+    if title and title.startswith("#") and title[1:].isdigit():   # --title "#2919": pick by window id when titles repeat
+        hits = [x for x in ws if str(x["window_id"]) == title[1:]]
+    else:
+        hits = [x for x in ws if not title or title.lower() in x["title"].lower()]
+    exact =[x for x in hits if title and x["title"].lower() == title.lower()]
+    if len(hits) > 1 and len(exact) == 1:   # e.g. "iPhone Mirroring" vs "Welcome to iPhone Mirroring"
+        hits = exact
+    if len(hits) != 1:
+        listing = "\n".join(f"  {x['window_id']}: {x['title']!r}" for x in ws) or "  (no titled windows)"
+        sys.exit(f"refused: {len(hits)} {name} windows match {title!r}; need exactly 1. Pass --title.\n{listing}")
+    target = hits[0]
+    key = f"{pid}:{target['window_id']}"
+    claims = load_claims()
+    # Drop claims whose owner session ended or whose app process is gone.
+    live = {k: v for k, v in claims.items() if owner_alive(v) and proc_path(int(k.split(":")[0]))}
+    held = live.get(key)
+    if held and held.get("owner") != AGENT_KEY:
+        sys.exit(f"refused: window {target['title']!r} of {name} is claimed by another session. Nothing was done.")
+    live[key] = {"owner": AGENT_KEY, "owner_pid": os.environ.get("CLAUDE_PID"), "app": name,
+                 "title": target["title"], "since": time.strftime("%F %T")}
+    save_claims(live)
+    s = load_state()
+    s["win"] = {"pid": pid, "window_id": target["window_id"], "app": name, "bundle": bundle, "exe": exe,
+                "title": target["title"]}
+    save_state(s)
+    print(f"claimed {name} window {target['title']!r} (pid {pid}, window {target['window_id']})")
+
+
+# ---------- guarded sends (tab win send) ----------
+# One command per message: check the recipient and the exact file or text,
+# refuse a repeat of the same send, send once, then confirm exactly one new
+# message landed. Never retries: an unclear result stops and says so.
+# Messages goes through its own AppleScript `send` (no clicking) and is
+# confirmed in its database; other apps type into a named message box and
+# press Return there.
+
+SEND_LOG = os.path.expanduser("~/.cache/claude-tab/sends.jsonl")
+SEND_REPEAT_S = 15 * 60
+CHAT_DB = os.path.expanduser("~/Library/Messages/chat.db")
+
+
+def send_key(app, to, body):
+    import hashlib
+    return hashlib.sha256(f"{app}\0{to}\0{body}".encode()).hexdigest()[:24]
+
+
+def send_log_check(key, again):
+    """Refuse a send that matches one in the last SEND_REPEAT_S seconds, unless
+    --again. Entries are written before sending, so a send that crashed or hung
+    still blocks the repeat."""
+    try:
+        rows = [json.loads(l) for l in open(SEND_LOG) if l.strip()]
+    except FileNotFoundError:
+        rows = []
+    recent = [r for r in rows if r.get("key") == key and time.time() - r.get("t", 0) < SEND_REPEAT_S]
+    if recent and not again:
+        r = recent[-1]
+        sys.exit(f"refused: the same send was tried {int(time.time() - r["t"])}s ago ({r.get('status')}). "
+                 "Nothing was sent. If the user wants it sent again, rerun with --again.")
+
+
+def send_log_write(key, **kw):
+    os.makedirs(os.path.dirname(SEND_LOG), exist_ok=True)
+    with open(SEND_LOG, "a") as f:
+        f.write(json.dumps({"key": key, "t": time.time(), **kw}) + "\n")
+
+
+def chat_db():
+    import sqlite3
+    try:
+        return sqlite3.connect(f"file:{CHAT_DB}?mode=ro", uri=True, timeout=5)
+    except sqlite3.Error as e:
+        sys.exit(f"refused: can't read the Messages database ({e}); it needs Full Disk Access. Nothing was sent.")
+
+
+def messages_handle(db, to, new=False):
+    """The one handle id (phone or email) in Messages that `to` names. Only
+    people already in a one-to-one Messages conversation are accepted, unless
+    `new` (a first message): then a full +country phone or an email."""
+    rows = db.execute("SELECT DISTINCT h.id FROM handle h JOIN chat_handle_join j ON j.handle_id = h.ROWID "
+                      "WHERE j.chat_id IN (SELECT chat_id FROM chat_handle_join GROUP BY chat_id "
+                      "HAVING count(*) = 1)").fetchall()
+    ids = [r[0] for r in rows]
+    want = to.strip().lower()
+    digits = re.sub(r"\D", "", want)
+    hits = {i for i in ids if i.lower() == want}
+    if not hits and "@" not in want and len(digits) >= 10:
+        hits = {i for i in ids if re.sub(r"\D", "", i).endswith(digits[-10:])}
+    if not hits and new:
+        if re.fullmatch(r"\+\d{10,15}", to.strip()) or re.fullmatch(r"[^@\s]+@[^@\s]+\.\w+", want):
+            return to.strip() if to.strip().startswith("+") else want
+        sys.exit(f"refused: --new needs a full phone like +14085551234 or an email, not {to!r}. Nothing was sent.")
+    if len(hits) != 1:
+        sys.exit(f"refused: {len(hits)} one-to-one Messages conversations match {to!r}; need exactly 1 "
+                 f"({', '.join(sorted(hits)[:4]) or 'none'}). Use the exact phone (+1...) or email, or --new for a first message. Nothing was sent.")
+    return hits.pop()
+
+
+def messages_new(db, handle, after):
+    """Messages from me to `handle` (one-to-one chats only) with ROWID > after."""
+    return db.execute(
+        "SELECT DISTINCT m.ROWID, m.error, m.is_sent, m.is_delivered, m.text, m.attributedBody, "
+        "(SELECT group_concat(a.transfer_name, '|') FROM message_attachment_join x "
+        " JOIN attachment a ON a.ROWID = x.attachment_id WHERE x.message_id = m.ROWID) "
+        "FROM message m JOIN chat_message_join c ON c.message_id = m.ROWID "
+        "JOIN chat_handle_join j ON j.chat_id = c.chat_id JOIN handle h ON h.ROWID = j.handle_id "
+        "WHERE m.ROWID > ? AND m.is_from_me = 1 AND h.id = ? AND c.chat_id IN "
+        "(SELECT chat_id FROM chat_handle_join GROUP BY chat_id HAVING count(*) = 1) ORDER BY m.ROWID",
+        (after, handle)).fetchall()
+
+
+def send_messages(to, path, text, again, new=False):
+    db = chat_db()
+    handle = messages_handle(db, to, new)
+    if path:
+        path = os.path.abspath(os.path.expanduser(path))
+        if not os.path.isfile(path):
+            sys.exit(f"refused: {path} is not a file. Nothing was sent.")
+        import hashlib
+        body = "file:" + hashlib.sha256(open(path, "rb").read()).hexdigest()
+    else:
+        body = "text:" + text
+    key = send_key("Messages", handle, body)
+    win_lock()   # one send at a time across sessions
+    send_log_check(key, again)
+    last = db.execute("SELECT coalesce(max(ROWID), 0) FROM message").fetchone()[0]
+    what = f"file {os.path.basename(path)} ({os.path.getsize(path)} bytes)" if path else f"text {text[:60]!r}"
+    send_log_write(key, status="sending", app="Messages", what=what)
+    # Messages' AppleScript: the service picks iMessage or SMS from the
+    # existing conversation. Arguments go in as argv, never into the script text.
+    script = ('on run argv\n'
+              '  tell application "Messages"\n'
+              '    set b to participant (item 1 of argv) of (1st account whose service type = iMessage)\n'
+              '    if (item 2 of argv) is "file" then\n'
+              '      send (POSIX file (item 3 of argv)) to b\n'
+              '    else\n'
+              '      send (item 3 of argv) to b\n'
+              '    end if\n'
+              '  end tell\n'
+              'end run')
+    sendpath = path
+    if path:
+        # Messages is sandboxed: a file it can't read (e.g. under /tmp) goes out
+        # as an EMPTY message with no error. Stage a copy under ~/Pictures,
+        # which it can read; copies older than a day are cleared.
+        import shutil, uuid
+        stage = os.path.expanduser("~/Pictures/tab-send")
+        for old in (os.listdir(stage) if os.path.isdir(stage) else []):
+            o = os.path.join(stage, old)
+            if time.time() - os.path.getmtime(o) > 86400:
+                shutil.rmtree(o, ignore_errors=True)
+        d = os.path.join(stage, uuid.uuid4().hex[:12])
+        os.makedirs(d)
+        sendpath = os.path.join(d, os.path.basename(path))
+        shutil.copy2(path, sendpath)
+    p = subprocess.run(["osascript", "-e", script, handle, "file" if path else "text", sendpath or text],
+                       capture_output=True, text=True, timeout=60)
+    if p.returncode:
+        send_log_write(key, status="script error", app="Messages", what=what)
+        sys.exit(f"Messages refused the send: {p.stderr.strip()[:300]}. Check the conversation before trying "
+                 "again; not retrying.")
+    # Confirm in the database: exactly one new message to this person, with
+    # the file's name or the text, and no error.
+    name = os.path.basename(path) if path else None
+
+    def matches(r):
+        if name:
+            return name in (r[6] or "").split("|")
+        return (r[4] or "") == text or (r[5] is not None and text.encode() in r[5])
+    # Wait until our message is sent or failed (up to 20s). Rows that settle
+    # without matching (an empty message) end the wait after 3s.
+    start, rows, ours = time.time(), [], []
+    while time.time() < start + 20:
+        rows = messages_new(db, handle, last)
+        ours = [r for r in rows if matches(r)]
+        settled = rows and all(r[2] or r[1] for r in rows)
+        if (ours and all(r[2] or r[1] for r in ours)) or (settled and time.time() > start + 3):
+            break
+        time.sleep(0.3)
+    status = ("sent" if len(ours) == 1 and ours[0][2] and not ours[0][1] else
+              "failed" if len(ours) == 1 and ours[0][1] else
+              "unconfirmed" if not ours else f"{len(ours)} copies")
+    send_log_write(key, status=status, app="Messages", what=what)
+    if status == "sent":
+        print(f"sent once to {handle}: {what} (message {ours[0][0]}"
+              f"{', delivered' if ours[0][3] else ', not delivered yet'})")
+        return
+    empty = [r for r in rows if not r[4] and r[5] is None and not r[6]]
+    print(f"ALERT: {status}: {what} to {handle}. {len(rows)} new message(s) from you in that chat"
+          f"{f', {len(empty)} of them empty' if empty else ''}"
+          f"{f', error {ours[0][1]}' if len(ours) == 1 and ours[0][1] else ''}. Not retrying. "
+          "Stop and tell the user.")
+    sys.exit(3)
+
+
+def send_window(w, composer, text, again, confirmed):
+    """Generic: type `text` into the one element matching `composer` in the
+    claimed window, press Return in it, and confirm the box emptied and the
+    text shows once more than before."""
+    if not confirmed:
+        sys.exit("refused: show the user the recipient and exact text, get their approval, then add --confirmed.")
+    if "\n" in text or "\r" in text:
+        sys.exit("refused: one line only; a newline would send early.")
+    tree = win_stable(w, [])
+    title = w.get("now", {}).get("title") or w["title"]
+    key = send_key(w["app"], title, "text:" + text)
+    send_log_check(key, again)
+    idx, desc, _ = win_resolve(tree, composer)
+    before = tree.count(text)
+    pid, wid = w["pid"], w["window_id"]
+    cua("set_value", {"pid": pid, "window_id": wid, "element_index": idx, "value": text})
+    typed = win_settle(w, tree, done=lambda t: t.count(text) > before, limit=2.0)
+    if typed.count(text) != before + 1:
+        sys.exit(f"refused: after typing, the text shows {typed.count(text)}× (expected {before + 1}). "
+                 "Nothing was sent; check `tab win state`.")
+    idx2, desc2, _ = win_resolve(typed, composer)   # fresh index for the key press
+    what = f"text {text[:60]!r} in {title!r}"
+    send_log_write(key, status="sending", app=w["app"], what=what)
+    cua("press_key", {"pid": pid, "window_id": wid, "key": "return", "element_index": idx2})
+
+    def novalue(d):   # the message box with its typed value taken out
+        return re.sub(r' = ".*?"(?= id=|$)', "", d)
+
+    def emptied(t):
+        e = [d for _, d, _ in win_elements(t) if novalue(d) == novalue(desc2)]
+        return bool(e) and not any(text in d for d in e)
+    after = win_settle(w, typed, done=emptied, limit=5.0)
+    n = after.count(text)
+    status = "sent" if emptied(after) and n == before + 1 else \
+             "still in box" if not emptied(after) else f"shows {n}× (expected {before + 1})"
+    send_log_write(key, status=status, app=w["app"], what=what)
+    if status == "sent":
+        print(f"sent once: {what}")
+        return
+    print(f"ALERT: {status}: {what}. Not retrying. Stop and tell the user.")
+    sys.exit(3)
+
+
+def win_main(a):
+    confirmed, again, new = "--confirmed" in a, "--again" in a, "--new" in a
+    expects, pos, it = [], [], iter(a)
+    opts = {"--title": None, "--open": None, "--action": None, "--in": None,
+            "--to": None, "--file": None, "--text": None, "--composer": None}
+    for x in it:
+        if x in ("--confirmed", "--again", "--new"):
+            continue
+        if x == "--expect":
+            t, _, n = next(it, "").rpartition("=")
+            if not t or not n.isdigit():
+                sys.exit("--expect takes TEXT=N")
+            expects.append((t, int(n)))
+        elif x in opts:
+            opts[x] = next(it, None)
+        else:
+            pos.append(x)
+    if not pos:
+        sys.exit("usage: tab win start|state|find|click|type|keys|scroll|look|do|send|done|list ... (see `tab help`)")
+    cmd, rest = pos[0], pos[1:]
+
+    if cmd == "start":
+        if not rest:
+            sys.exit("usage: tab win start <app name|bundle id> [--title T] [--open FILE]")
+        return win_start(rest[0], opts["--title"], opts["--open"])
+    if cmd == "list":
+        win_lock()
+        for k, v in load_claims().items():
+            mine = " (this session)" if v.get("owner") == AGENT_KEY else ""
+            print(f"{k:14} {v.get('app')}: {v.get('title')!r}{mine}{'' if owner_alive(v) else ' [owner gone]'}")
+        return
+
+    if cmd in ("done", "close") and load_state().get("win"):
+        w0 = load_state()["win"]
+        gone = w0["window_id"] not in {x["window_id"] for x in app_windows(w0["pid"])} if proc_path(w0["pid"]) else True
+        if cmd == "close" and not gone:
+            gone = not re.search(r"^\s*- (?:\[\d+\] )?AXWindow\b", win_tree(dict(w0)), re.M)
+        if cmd == "close" and gone:
+            cmd = "done"   # already closed: just release it
+    if cmd == "done":   # works even if the window is already gone
+        win_lock()
+        w = load_state().get("win")
+        if not w:
+            sys.exit("no window claimed by this session")
+        c = load_claims()
+        if c.get(f"{w['pid']}:{w['window_id']}", {}).get("owner") == AGENT_KEY:
+            c.pop(f"{w['pid']}:{w['window_id']}"); save_claims(c)
+        s = load_state(); s.pop("win", None); save_state(s)
+        print(f"released {w['app']} window {w['title']!r} (left open if it still is)")
+        return
+
+    if cmd == "send" and rest[:1] and rest[0].lower() == "messages":
+        if not confirmed:
+            sys.exit("refused: show the user the recipient and the exact file or text, get their approval, "
+                     "then add --confirmed.")
+        if not opts["--to"] or bool(opts["--file"]) == bool(opts["--text"]):
+            sys.exit("usage: tab win send Messages --to <phone|email> (--file PATH | --text T) --confirmed [--again] [--new]")
+        if opts["--file"] and os.environ.get("TAB_WIN_MESSAGES_FILE") != "1":
+            # 2026-10-28, macOS 26: Messages' AppleScript file send went out as
+            # an empty message 3 times (to the user's own number), from /tmp and
+            # from ~/Pictures. Blocked until a working route is found.
+            sys.exit("refused: sending files through Messages' script goes out as an EMPTY message on this "
+                     "macOS (tested 2026-10-28). Nothing was sent. Text sends work; for a file, ask the user.")
+        return send_messages(opts["--to"], opts["--file"], opts["--text"], again, new)
+
+    if cmd == "do":
+        # Several steps in one process: one lock, one daemon connection, no
+        # per-step process start. Each step still re-checks the window and
+        # resolves its target in a fresh snapshot. Stops at the first refusal.
+        import shlex
+        if not rest:
+            sys.exit("usage: tab win do 'click Save' 'type AXTextField hello' ...")
+        win_lock()
+        for n, step in enumerate(rest, 1):
+            argv = shlex.split(step)
+            if not argv or argv[0] in ("start", "done", "close", "list", "do", "send"):
+                sys.exit(f"step {n} ({step!r}): only state|find|look|click|type|keys|scroll|tap|drag|wheel run inside `do`")
+            print(f"--- step {n}: {step}")
+            try:
+                win_main(argv)
+            except SystemExit as e:
+                if e.code not in (None, 0):
+                    print(f"--- stopped at step {n} of {len(rest)}; steps after it did not run", file=sys.stderr)
+                raise
+        return
+
+    w = win_pin()
+    messaging = bool(WIN_MESSAGING.search(w["exe"]))
+    pid, wid = w["pid"], w["window_id"]
+
+    if cmd == "send":
+        if not opts["--composer"] or not opts["--text"]:
+            sys.exit("usage: tab win send --composer <message box text> --text T --confirmed [--again]  "
+                     "(claimed window), or tab win send Messages --to ... (--file P | --text T)")
+        return send_window(w, opts["--composer"], opts["--text"], again, confirmed)
+    if cmd == "state":
+        print(win_tree(w))
+    elif cmd == "find":
+        needle = " ".join(rest).lower()
+        hits = [f"[{i}] {d[:200]}" for i, d, _ in win_elements(win_tree(w)) if needle in d.lower()]
+        print("\n".join(hits) or "no match")
+    elif cmd == "look":
+        path = rest[0] if rest else f"/tmp/win-{int(time.time())}.png"
+        p = subprocess.run(["cua-driver", "call", "screenshot", json.dumps({"window_id": wid}),
+                            "--screenshot-out-file", path], capture_output=True, text=True, timeout=60)
+        if p.returncode or not os.path.exists(path):
+            sys.exit(f"screenshot failed: {(p.stderr or p.stdout).strip()[:300]}")
+        print(path)
+    elif cmd == "click":
+        if not rest:
+            sys.exit("usage: tab win click <text> [--action pick|show_menu|confirm|cancel|open] [--confirmed] [--expect TEXT=N]")
+        text = rest[0]
+        tree = win_tree(w)
+        idx, desc, menu = win_resolve(tree, text)
+        if menu:
+            win_only(w, f"the menu-bar item {desc[:60]!r}")
+        send = bool(WIN_SENDLIKE.search(desc))
+        if send:
+            if not confirmed:
+                sys.exit(f"refused: [{idx}] {desc[:120]} looks like a send/submit/delete control. Show the user "
+                         "exactly what will go out, get their approval for this send, then rerun with --confirmed.")
+            if messaging and not expects:
+                sys.exit("refused: sending in a messaging app needs at least one --expect TEXT=N "
+                         "(e.g. the attachment count and the recipient) so duplicates are caught.")
+            tree = win_stable(w, expects)
+            idx, desc, menu = win_resolve(tree, text)
+        args = {"pid": pid, "window_id": wid, "element_index": idx}
+        if opts["--action"]:
+            args["action"] = opts["--action"]
+        print(cua("click", args).strip())
+
+        def present(t):
+            return any(d == desc for _, d, _ in win_elements(t))
+        # Wait for the screen to react (up to 5s for a send, until its control
+        # is gone) rather than a fixed 2s / 0.3s sleep.
+        after = win_settle(w, tree, done=(lambda t: not present(t)) if send else None,
+                           limit=5.0 if send else 0.3)
+        still = present(after)
+        if send:
+            for t, n in expects:
+                print(f"after send: {t!r} × {after.count(t)}")
+            if still:
+                print(f"ALERT: the send control is still showing: {desc[:120]}. Not retrying. Stop and tell the user.")
+                sys.exit(3)
+            print("sent once; send control is gone.")
+        else:
+            print(f"clicked [{idx}] {desc[:120]}; target {'still present' if still else 'gone'} after click")
+    elif cmd in ("tap", "drag"):
+        # Pixel clicks for surfaces with no AX tree (iPhone Mirroring's video feed,
+        # canvases). Coords are window-local pixels of a `tab win look` screenshot.
+        n = 2 if cmd == "tap" else 4
+        if len(rest) < n or not all(re.fullmatch(r"\d+", v) for v in rest[:n]):
+            sys.exit("usage: tab win tap X Y | tab win drag X1 Y1 X2 Y2 (pixels of `tab win look`)")
+        v = [int(x) for x in rest[:n]]
+        if cmd == "tap":
+            print(cua("click", {"pid": pid, "window_id": wid, "x": v[0], "y": v[1]}).strip())
+        else:
+            print(cua("drag", {"pid": pid, "window_id": wid, "from_x": v[0], "from_y": v[1],
+                               "to_x": v[2], "to_y": v[3]}).strip())
+    elif cmd == "wheel":
+        # Trackpad-style scroll posted to this app's pid only (iPhone Mirroring ignores
+        # PageDown and mouse drags). Positive = content moves up (scroll down), in points.
+        if not rest or not re.fullmatch(r"-?\d+", rest[0]):
+            sys.exit("usage: tab win wheel <points, + = down>")
+        import Quartz
+        info = [x for x in Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionIncludingWindow, wid) or []]
+        if not info:
+            sys.exit("refused: can't find the claimed window's bounds")
+        b = info[0]["kCGWindowBounds"]
+        pt = (b["X"] + b["Width"] / 2, b["Y"] + b["Height"] / 2)
+        total, step = -int(rest[0]), 20
+        steps = max(1, abs(total) // step)
+        for i in range(steps + 2):
+            dy = 0 if i in (0, steps + 1) else (step if total > 0 else -step)
+            e = Quartz.CGEventCreateScrollWheelEvent(None, Quartz.kCGScrollEventUnitPixel, 1, dy)
+            Quartz.CGEventSetLocation(e, pt)
+            Quartz.CGEventSetIntegerValueField(e, 91, wid)   # window under pointer
+            Quartz.CGEventSetIntegerValueField(e, 92, wid)   # window that can handle it
+            Quartz.CGEventSetIntegerValueField(e, Quartz.kCGScrollWheelEventScrollPhase,
+                                               1 if i == 0 else (4 if i == steps + 1 else 2))
+            Quartz.CGEventPostToPid(pid, e)
+            time.sleep(0.01)
+        print(f"wheel {rest[0]} pt at {pt}")
+    elif cmd == "type":
+        if len(rest) < 2:
+            sys.exit("usage: tab win type <element text> <value>")
+        text, value = rest[0], rest[1]
+        if messaging and ("\n" in value or "\r" in value):
+            sys.exit("refused: newlines can send a message in a messaging app. Type one line only.")
+        idx, desc, menu = win_resolve(win_tree(w), text)
+        # set_value is a pure AX write to this one element: it replaces the value
+        # (like `tab input`) and never falls back to keystrokes, which would go
+        # to whatever window has focus.
+        print(cua("set_value", {"pid": pid, "window_id": wid, "element_index": idx, "value": value}).strip())
+        print(f"set [{idx}] {desc[:60]} to {value[:60]!r}")
+    elif cmd == "keys":
+        if not rest:
+            sys.exit("usage: tab win keys <key or combo, e.g. return | cmd+s> [--in <element text>] [--confirmed]")
+        parts = [p.strip().lower() for p in rest[0].split("+") if p.strip()]
+        mods = [p for p in parts if p in ("cmd", "command", "shift", "option", "alt", "ctrl", "control", "fn")]
+        key = [p for p in parts if p not in mods]
+        if len(key) != 1:
+            sys.exit(f"refused: {rest[0]!r} needs exactly one non-modifier key")
+        mods = [{"command": "cmd", "alt": "option", "control": "ctrl"}.get(m, m) for m in mods]
+        if "cmd" in mods and key[0] == "v":
+            sys.exit("refused: synthetic cmd+v is blocked (it repeated ~138 times into WhatsApp on 2026-09-23). "
+                     "Attach files with the app's attach button.")
+        if messaging:
+            sys.exit("refused: raw keys into a messaging app are blocked. Use `tab win click` / `tab win type`, "
+                     "which guard sends.")
+        win_only(w, f"the key {rest[0]!r}")
+        if key[0] in ("return", "enter") and mods and not confirmed:
+            sys.exit("refused: Cmd/Ctrl+Return sends or submits in many apps. Get the user's approval, then add --confirmed.")
+        if mods:
+            # press_key drops modifiers; hotkey sends the combo. window_id makes the
+            # driver focus THIS window (without raising it) before the keys fire.
+            if opts["--in"]:
+                sys.exit("refused: --in works with single keys only; shortcuts go to the claimed window.")
+            print(cua("hotkey", {"pid": pid, "window_id": wid, "keys": mods + key}).strip())
+        else:
+            args = {"pid": pid, "window_id": wid, "key": key[0]}
+            if opts["--in"]:
+                args["element_index"] = win_resolve(win_tree(w), opts["--in"])[0]
+            print(cua("press_key", args).strip())
+    elif cmd == "scroll":
+        d = rest[0] if rest else "down"
+        if d not in ("up", "down", "left", "right"):
+            sys.exit("usage: tab win scroll up|down|left|right [amount] [--in <element text>]")
+        win_only(w, "scrolling (sent as keystrokes)")
+        args = {"pid": pid, "window_id": wid, "direction": d, "amount": int(rest[1]) if len(rest) > 1 else 3}
+        args["element_index"] = win_resolve(win_tree(w), opts["--in"] or "AXScrollArea")[0]
+        print(cua("scroll", args).strip())
+    elif cmd == "close":
+        # An AX press on this window's own close button. macOS lists the title
+        # bar buttons as close, zoom, minimize, and only zoom carries a label
+        # ("...zoom the window"), so close is the button right before zoom.
+        # No such pair -> refuse rather than guess (a wrong guess could minimize
+        # or zoom). A save/discard sheet is answered first, only with --discard.
+        def raw(tree):
+            return [(int(m.group(1)), m.group(2)) for m in re.finditer(r"^\s*- \[(\d+)\] (.*)$", tree, re.M)]
+
+        def answer_sheet(tree):
+            lines = raw(tree)
+            if not any(r.startswith("AXSheet") for _, r in lines):
+                return False
+            btn = [(i, r) for i, r in lines if r.startswith("AXButton") and
+                   re.search(r'"(Discard|Don.t Save|Delete)"', r)]
+            if not btn:
+                sys.exit("the window shows a sheet with no Discard / Don't Save button; check `tab win state`")
+            if "--discard" not in a:
+                sys.exit(f"the window asks about unsaved changes ({btn[0][1][:40]}). Save with `tab win click Save`, "
+                         "or rerun `tab win close --discard` after the user agrees.")
+            cua("click", {"pid": pid, "window_id": wid, "element_index": btn[0][0]})
+            return True
+
+        def still_open():
+            for _ in range(15):   # a closed window can linger in the list briefly
+                if wid not in {x["window_id"] for x in app_windows(pid)}:
+                    return False
+                if not re.search(r"^\s*- (?:\[\d+\] )?AXWindow\b", win_tree(w), re.M):
+                    return False
+                time.sleep(0.2)
+            return True
+
+        tree = win_tree(w)
+        if answer_sheet(tree) and not still_open():
+            pass
+        else:
+            lines = raw(win_tree(w))
+            zoom = [k for k, (i, r) in enumerate(lines) if r.startswith("AXButton") and "zoom the window" in r]
+            if not zoom or zoom[0] == 0 or not lines[zoom[0] - 1][1].startswith("AXButton"):
+                sys.exit("refused: couldn't identify this window's close button for sure. Nothing was done.")
+            cua("click", {"pid": pid, "window_id": wid, "element_index": lines[zoom[0] - 1][0]})
+            if still_open():
+                answer_sheet(win_tree(w))
+                if still_open():
+                    sys.exit("the window is still open; check `tab win state`")
+        c = load_claims(); c.pop(f"{pid}:{wid}", None); save_claims(c)
+        s = load_state(); s.pop("win", None); save_state(s)
+        print(f"closed {w['app']} window {w['title']!r}")
+    else:
+        sys.exit(f"unknown `tab win` command {cmd!r}; see `tab help`")
+
+
+# ---------- CLI ----------
+
+
+
+if __name__ == "__main__":
+    win_main(sys.argv[1:])

@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Set up /tab on macOS, Linux or Windows. Safe to run any number of times:
+every step checks first and only changes what is missing or wrong.
+
+  python3 install          set up, then walk you through the one manual step
+  python3 install check    report only; exit 0 = ready, 1 = something to fix
+
+Steps:
+  1. needs Python 3.8+ and Google Chrome (or Chromium)
+  2. links this folder as a skill for Claude Code (and Codex, if installed)
+  3. registers the native helper with every Chromium browser on this machine
+  4. creates profiles.md from profiles.example.md if there is none
+  5. Chrome only lets a person load an unpacked extension, so it opens
+     chrome://extensions with the folder path on your clipboard (3 clicks)
+  6. waits until a profile connects; adds the id Chrome really gave the
+     extension, so the link works however Chrome computed it
+"""
+import os, shutil, subprocess, sys, time
+
+if sys.version_info < (3, 8):
+    sys.exit("/tab needs Python 3.8 or newer.")
+for stream in (sys.stdout, sys.stderr):
+    try:
+        stream.reconfigure(errors="replace")
+    except Exception:
+        pass
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(HERE, "scripts"))
+import tabplat as P  # noqa: E402
+
+EXT = os.path.join(HERE, "extension")
+NATIVE = os.path.join(HERE, "native")
+CHECK = sys.argv[1:2] == ["check"]
+COLOR = sys.stdout.isatty() and (P.OS != "windows" or os.environ.get("WT_SESSION"))
+problems = []
+
+
+def ok(msg):
+    print(("  \033[32m✓\033[0m " if COLOR else "  ✓ ") + msg)
+
+
+def bad(msg, fix):
+    print(("  \033[31m✗\033[0m " if COLOR else "  ✗ ") + msg + "\n      -> " + fix)
+    problems.append(msg)
+
+
+def link_dir(link, target):
+    """Symlink; on Windows fall back to a junction, which needs no admin rights."""
+    os.makedirs(os.path.dirname(link), exist_ok=True)
+    try:
+        os.symlink(target, link, target_is_directory=True)
+    except OSError:
+        if P.OS != "windows":
+            raise
+        subprocess.run(["cmd", "/c", "mklink", "/J", link, target], check=True, capture_output=True)
+
+
+def connected():
+    """Profiles whose extension is talking to the helper right now."""
+    import glob, json
+    out = []
+    for f in glob.glob(os.path.join(P.HOSTS, "*.json")):
+        try:
+            info = json.load(open(f))
+            if P.parent_and_name(info["pid"]) is None:
+                continue
+            out.append(f"{info.get('email') or '?'} (v{info.get('version')})")
+        except Exception:
+            pass
+    return out
+
+
+def register_all(extra_ids=()):
+    """Point every browser's registration at our launcher, allowing this
+    folder's ids. Returns True if anything changed."""
+    launcher = P.write_launcher(NATIVE) if not CHECK else None
+    ids = set(P.unpacked_ids(EXT)) | P.loaded_ids(EXT) | set(extra_ids)
+    changed, missing = False, []
+    for name, data, exes, target in P.browsers():
+        if not os.path.isdir(data) and not any(x and os.path.exists(x) for x in exes):
+            continue                       # browser not installed
+        have, path = P.registered_ids(target)
+        want_path = launcher or path
+        good = ids <= have and path and os.path.exists(path) and \
+            os.path.realpath(path).startswith(os.path.realpath(NATIVE))
+        if good:
+            continue
+        if CHECK:
+            if P.chrome()[0] in exes:   # the browser the CLI drives; others are a bonus
+                missing.append(name)
+            continue
+        P.register(target, want_path, have | ids)   # keep ids allowed earlier
+        changed = True
+    return changed, missing
+
+
+# ---------------------------------------------------------------------------
+
+print(f"\n1. Requirements ({P.OS})")
+ok(f"Python {sys.version.split()[0]}")
+exe, data = P.chrome()
+if exe:
+    ok(f"browser: {exe}")
+else:
+    bad("Google Chrome / Chromium not found",
+        "install Chrome (google.com/chrome), or set TAB_CHROME to its executable, then run this again")
+if P.OS != "mac":
+    print("     (driving native desktop apps, `tab win`, is macOS only; everything else works here)")
+
+print("\n2. Skill links")
+for name, root in (("Claude Code", "~/.claude"), ("Codex", "~/.codex")):
+    root = os.path.expanduser(root)
+    if not os.path.isdir(root):
+        if name == "Claude Code":
+            bad("~/.claude not found", "install Claude Code first (claude.com/claude-code), then run this again")
+        continue
+    link = os.path.join(root, "skills", "tab")
+    if os.path.exists(link) and os.path.realpath(link) == HERE:
+        ok(f"{name}: {link}")
+    elif os.path.lexists(link):
+        bad(f"{name}: {link} already exists and is something else",
+            "move it aside (it may be an older copy), then run this again")
+    elif CHECK:
+        bad(f"{name}: not linked", "run: python3 install")
+    else:
+        link_dir(link, HERE)
+        ok(f"{name}: linked {link}")
+if not CHECK:
+    for f in ("scripts/tab", "scripts/tab-win", "scripts/tab-sites", "native/tab_host.py", "install"):
+        f = os.path.join(HERE, f)
+        if P.OS != "windows" and os.path.exists(f):
+            os.chmod(f, os.stat(f).st_mode | 0o111)
+    if P.OS == "windows":
+        with open(os.path.join(HERE, "scripts", "tab.cmd"), "w", newline="") as f:
+            f.write(f'@"{sys.executable}" "%~dp0tab" %*\r\n')
+
+print("\n3. Native helper")
+changed, missing = register_all()
+if missing:
+    bad("not registered with: " + ", ".join(missing), "run: python3 install")
+else:
+    ok(("registered" if changed else "already registered") + f" (extension id {P.unpacked_ids(EXT)[0]})")
+
+print("\n4. Profile routing")
+prof = os.path.join(HERE, "profiles.md")
+if os.path.exists(prof):
+    ok("profiles.md")
+elif CHECK:
+    bad("no profiles.md", "run: python3 install")
+else:
+    shutil.copy(os.path.join(HERE, "profiles.example.md"), prof)
+    ok("created profiles.md: tell your agent which Chrome profile is for what")
+
+print("\n5. Extension in Chrome")
+live = connected()
+if live:
+    for p in live:
+        ok(f"connected: {p}")
+    print("     To add another profile: load the extension there too (same 3 clicks).")
+elif CHECK:
+    bad("no Chrome profile connected", "run: python3 install")
+elif exe:
+    copied = P.copy_to_clipboard(EXT)
+    P.launch_chrome("chrome://extensions")
+    paste = {"mac": "⌘⇧G, then ⌘V, then Return", "windows": "Ctrl+L, then Ctrl+V, then Enter",
+             "linux": "Ctrl+L, then Ctrl+V, then Enter"}[P.OS]
+    print(f"""
+  Chrome is open at chrome://extensions{', and the folder path is on your clipboard' if copied else ''}.
+  In a Chrome profile that is SIGNED IN to a Google account:
+
+    a. turn on   Developer mode   (top right)
+    b. click     Load unpacked    (top left)
+    c. choose    {EXT}
+                 ({paste}, then Select)
+
+  You should see "Claude Agent Tabs". Waiting for it to connect (Ctrl+C to stop)...""")
+    try:
+        start = time.time()
+        while not (live := connected()):
+            register_all()          # Chrome may have given it an id we couldn't predict: allow it
+            time.sleep(1)
+            if time.time() - start > 60 and int(time.time() - start) % 60 == 0:
+                print("     still waiting. Loaded but not connecting? Is that profile signed in to Google?")
+        ok(f"connected: {live[0]}")
+    except KeyboardInterrupt:
+        print()
+        bad("stopped before a profile connected", "load the extension, then run: python3 install check")
+
+print()
+if problems:
+    print(f"Not ready: {len(problems)} thing(s) to fix above.\n")
+    sys.exit(1)
+tab = os.path.join(HERE, "scripts", "tab.cmd" if P.OS == "windows" else "tab")
+print(f"Ready. Ask Claude Code to use /tab, or try:\n  {tab} profiles\n")
