@@ -9,6 +9,8 @@ import glob, hashlib, json, os, platform, shutil, socket, subprocess, sys, time
 
 OS = {"Darwin": "mac", "Windows": "windows"}.get(platform.system(), "linux")
 HOST_NAME = "com.claude.tab"
+# The Chrome Web Store copy's id, once it is listed: always allowed, on every OS.
+STORE_ID = ""
 CACHE = os.path.join(os.path.expanduser("~"), ".cache", "claude-tab")
 HOSTS = os.path.join(CACHE, "hosts")
 # Windows has no unix sockets in Python; TAB_TCP=1 forces that same path elsewhere (tests).

@@ -4,7 +4,7 @@ import concurrent.futures as cf, json, os, re, signal, socket, subprocess, sys, 
 
 T = os.environ.get("TAB_SCRIPT") or os.path.expanduser("~/.claude/skills/tab/scripts/tab")
 B = "http://127.0.0.1:8765"
-P = os.environ.get("TAB_STRESS_PROFILE", "Profile 54")   # a profile the user isn't working in
+P = os.environ.get("TAB_STRESS_PROFILE", "Default")   # set to a profile you are not working in
 EMAIL = None
 HERE = os.path.dirname(os.path.abspath(__file__))
 FAKE = os.path.join(HERE, "fake")
@@ -385,7 +385,7 @@ def _():
 def _():
     k = "st33"; start(k)
     tab(k, "click", find_index(k, "Show prompt"), "Show prompt")
-    tab(k, "dialog", "accept", "Aadit"); check(title(k) == "PROMPT:Aadit", title(k)); tab(k, "done")
+    tab(k, "dialog", "accept", "Alex"); check(title(k) == "PROMPT:Alex", title(k)); tab(k, "done")
 
 
 @scen(34, "page guards unload -> go elsewhere and done don't hang")

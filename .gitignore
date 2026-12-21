@@ -9,3 +9,5 @@ native/run-host
 native/run-host.bat
 scripts/tab.cmd
 tests/stress/fake/
+store/dist/
+local.md

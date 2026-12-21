@@ -12,6 +12,7 @@ without creating saved tab groups. Everything runs in the
 background: Chrome, windows, tabs, and native-app control (`$T win`).
 
 `T=~/.agents/skills/tab/scripts/tab`. Run `$T help` for every command.
+If `local.md` exists in this folder, read it too: it holds this machine's own rules.
 
 ## Shared source for all agents
 
@@ -50,7 +51,6 @@ and tabs a session attached to with `$T attach`.
 
 ## Routing
 
-Hooks enforce this: `route-guard.py` and `window-guard.py` deny the wrong path.
 
 | Task | Route |
 |---|---|
@@ -60,13 +60,7 @@ Hooks enforce this: `route-guard.py` and `window-guard.py` deny the wrong path.
 | Safari, Arc, other browsers | `$T win` |
 | Chrome's own settings or extensions pages | Neither; ask the user |
 | Mixed tasks (download in Chrome, open in Preview) | `$T start`, then `$T win` |
-| Page-speed or network debugging | `$T` only; the `chrome-devtools` MCP was removed 2026-09-27 |
-| Reading or checking a DocsDocs app screen (app.docs-docs.com) | `prod page <name or /path>` (live, one call: text, accessibility tree, screenshot); local checkout: `npm run page -- <name>`. `$T` only to change something as Aadit, or a page those can't reach |
-
-Since 2026-09-27 `/tab` is the **only** way to drive the browser or desktop.
-`route-guard.py` denies every other browser/computer-use MCP and skill, and
-`window-guard.py` denies raw `cua-driver`, `wact`, `cliclick`, AppleScript UI
-scripting and `open` on URLs/apps.
+| Page-speed or network debugging | `$T net` |
 
 Never use `chrome-devtools`, `WebFetch` or `browser-use` to read a page the user
 means in their own browser. Those have none of their logins.
@@ -80,7 +74,7 @@ signed in to a Google account (the link is addressed by its email).
 ## 2. Open the tab, close it when done
 
 ```bash
-$T start "Profile 13" https://brightspace.usc.edu
+$T start "Profile 1" https://github.com
 $T start Default https://mail.google.com          # 2nd tab, same session
 ```
 
@@ -121,7 +115,7 @@ in front of them), attach instead of opening a copy:
 
 ```bash
 $T list                       # web tabs in every connected profile, front one marked
-$T list invoices --profile "Profile 34"
+$T list invoices --profile "Profile 1"
 $T attach 1234567             # by id, or by text that matches exactly one tab
 $T attach "Stripe Dashboard"
 ```
@@ -252,7 +246,10 @@ longer); `$T done` still closes the tab.
 Stress suite (56 scenarios; 51-52 cover drag, 53-56 attach; local test site, no real accounts):
 `python3 ~/.claude/skills/tab/tests/stress/run.py [N ...]`.
 
-## WhatsApp Web and Slack: `$T wa`, `$T slack`
+## Optional add-on: WhatsApp Web and Slack (`$T wa`, `$T slack`)
+
+Site steps for two common chat apps. They default to the profile in
+`TAB_SITES_PROFILE`, else the one `profiles.md` names for work chats, else `Default`.
 
 One command per step, instead of 10-13 hand-written calls
 (`scripts/tab-sites`; its selectors are one table at its top). `$T wa help`
@@ -271,9 +268,6 @@ $T slack attach <path> [--text ...]  ·  $T slack send --confirmed --expect "<na
 - Each send is logged to `sends.jsonl` first; the same one within 15 min is
   refused unless `--again`. A result that isn't clean prints `ALERT`, exit 3:
   never retry, tell the user.
-- Proven live 2026-12-19 on Aadit's self-chat and self-DM: open, read, text
-  send, file + caption send, duplicate refusal, each send about 2 s.
-  WhatsApp's "Delivered" tick is still unseen (a self-chat goes straight to Read).
 
 ## Native Mac apps: `$T win`
 
@@ -403,24 +397,11 @@ duplicates, a changed count, or an unexpected page. Don't click again to fix it.
   `tab win` (native desktop apps) is macOS only.
 - **Extension:** unpacked from `~/.claude/skills/tab/extension` in each profile.
   After editing it, bump `version` in `manifest.json` and run `$T reload-ext`.
-- **Extension id:** comes from the folder path, so a profile can hold two copies
-  (`ejdhd...`, `afmoh...`). The native host lets one serve and prefers `afmoh...`.
-  Never add a `key` to the manifest: Chrome refuses to load an installed
-  extension whose id changed (2026-11-01, it took Profile 54 offline).
-- **Native host:** `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.claude.tab.json`
-  points at `native/tab_host.py` and allows only those ids (a third, `kclfo...`, is unused). A
-  missing id shows as "Access to the specified native messaging host is forbidden". Host
-  log: `~/.cache/claude-tab/hosts/host.log`.
-- **New profile, or stale code everywhere:** run `/tab-connect`
-  (`~/.claude/skills/tab-connect/scripts/tab-connect run`). It installs the
-  extension where missing and reloads it where present, in every signed-in
-  profile, then puts Chrome back. It's the one approved use of remote
-  debugging (2026-10-09); /tab itself never uses it.
+- **Extension id:** comes from the folder path (one folder reached by two paths
+  gives two ids; the helper lets one serve). Never add a `key` to the manifest:
+  Chrome refuses to load an installed extension whose id changed.
+- **Native host:** registered by `python3 install`. A missing id shows as
+  "Access to the specified native messaging host is forbidden": run the
+  installer again. Host log: `~/.cache/claude-tab/hosts/host.log`.
 - **A profile shows "not connected"** while Chrome runs it: `$T start` reloads
   stale extension code on its own. If the profile has no extension, see above.
-- **Other browser agents are off on this Mac:** Claude in Chrome and ChatGPT
-  for Chrome stay installed for other people using these profiles, but their
-  local helpers (`com.anthropic.claude_browser_extension`,
-  `com.openai.codexextension` in NativeMessagingHosts) are locked stubs
-  (`chflags uchg`, originals in `NativeMessagingHosts.disabled`). Codex's `tab`
-  and `window` skills point here.

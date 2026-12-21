@@ -23,7 +23,7 @@ same environment, so the session, its tabs and its guards are the same).
   tab slack send --confirmed --expect "<conversation name>=1" [--text "..."] [--again]
   tab slack help
 
-Sending: every `send` needs --confirmed (only after Aadit approved that exact message to
+Sending: every `send` needs --confirmed (only after the user approved that exact message to
 that exact chat) and an --expect naming the open chat ("<name>=1" is checked against the
 chat header, exactly). Other --expect TEXT=N are passed to /tab's own page check. The
 click goes through `tab click`, so guard_send, the 1 s stable-page check and the click
@@ -100,9 +100,22 @@ SLACK = {
 }
 SLACK_TEXT = {"send_label": "Send now", "failed_words": ("not delivered", "couldn’t send", "couldn't send", "failed to send")}
 SLACK_BASE = os.environ.get("TAB_SITES_SLACK_URL", "https://app.slack.com")
-SLACK_TEAM = "T0AQU2PQWVA"     # DocsDocs workspace (used when no URL names one)
+def _profiles_setting(name):
+    """The value of a line like "Name: `value`" in profiles.md, or None."""
+    try:
+        txt = open(os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "profiles.md")).read()
+    except OSError:
+        return None
+    m = re.search(name + r":\s*`([^`]+)`", txt)
+    return m.group(1) if m else None
 
-DEFAULT_PROFILE = "Profile 34"   # profiles.md: the profile for work chats (WhatsApp, Slack)
+
+# Slack workspace id (T...) used when no URL names one: TAB_SLACK_TEAM, else
+# "Slack workspace: `T...`" in profiles.md, else Slack's own last-used workspace.
+SLACK_TEAM = os.environ.get("TAB_SLACK_TEAM") or _profiles_setting("Slack workspace") or ""
+
+# Profile for chat sites: TAB_SITES_PROFILE, else "Chat sites profile: `<dir>`" in profiles.md, else Default.
+DEFAULT_PROFILE = os.environ.get("TAB_SITES_PROFILE") or _profiles_setting("Chat sites profile") or "Default"
 SENDS_LOG = os.path.expanduser(os.environ.get("TAB_SITES_SENDS_LOG", "~/.cache/claude-tab/sends.jsonl"))
 SITES_FILE = os.path.expanduser(f"~/.cache/claude-tab/sites-{re.sub(r'[^\w-]', '', T.KEY)}.json")
 SEL = {"wa": WA, "slack": SLACK}
@@ -318,7 +331,7 @@ def send_guards(site, g, header):
     """--confirmed first, before anything is typed or clicked; then the chat named by an
     --expect must be the open chat, exactly. Returns the expects left for /tab's page check."""
     if not g["--confirmed"]:
-        sys.exit("refused: sending needs --confirmed, which you may add only after Aadit approved this exact message "
+        sys.exit("refused: sending needs --confirmed, which you may add only after the user approved this exact message "
                  "to this exact chat in his own words. Nothing was typed or sent.")
     want = [t for t, n in g["--expect"] if norm(t).casefold() == norm(header).casefold()]
     if g["--to"]:
@@ -411,7 +424,7 @@ def wa_ready():
         if st == "ready":
             return
         if st == "qr":
-            sys.exit("refused: WhatsApp Web shows a QR code (not linked in this profile). Ask Aadit to link it.")
+            sys.exit("refused: WhatsApp Web shows a QR code (not linked in this profile). Ask the user to link it.")
         time.sleep(0.3)
     sys.exit(f"refused: WhatsApp Web's chat list (selector app_ready: {WA['app_ready']}) didn't load within 40s.")
 
@@ -572,7 +585,7 @@ def wa_attach(g):
         type_line("wa", "caption", cap)
     s = site_state(); s.setdefault("wa", {})["staged"] = {"file": path, "caption": cap or "", "chat": h["name"]}; save_site_state(s)
     print(f"STAGED, not sent. chat: {h['name']}\n  file: {path}\n  caption: {cap or '(none)'}")
-    print(f"To send, only after Aadit approves exactly this:\n  tab wa send --confirmed --expect {json.dumps(h['name'] + '=1')}")
+    print(f"To send, only after the user approves exactly this:\n  tab wa send --confirmed --expect {json.dumps(h['name'] + '=1')}")
 
 
 def wa_send(g):
@@ -602,7 +615,7 @@ def wa_send(g):
         what = f"file: {name or '(unknown)'}" + (f" caption: {staged['caption']}" if staged["caption"] else "")
     if recent_sends("wa", h["name"], what) and not g["--again"]:
         sys.exit(f"refused: the same {what[:80]!r} went to {h['name']!r} in the last 15 minutes. Add --again only if "
-                 "Aadit asked for a second copy. Nothing was sent.")
+                 "the user asked for a second copy. Nothing was sent.")
     before = {r["id"] for r in wa_rows(40) if r["id"]}
     if text is not None:
         type_line("wa", "compose", text)
@@ -697,12 +710,14 @@ def slack_ready():
         if st == "ready":
             return
         if st == "out" or re.search(r"signin|/ssb/", T.here()):
-            sys.exit("refused: Slack shows a sign-in page in this profile. Ask Aadit to sign in.")
+            sys.exit("refused: Slack shows a sign-in page in this profile. Ask the user to sign in.")
         time.sleep(0.3)
     sys.exit(f"refused: Slack (selector app_ready: {SLACK['app_ready']}) didn't load within 40s.")
 
 
 def slack_url(team, cid):
+    if not team:
+        return f"{SLACK_BASE.rstrip('/')}/client"     # Slack opens the last-used workspace
     return f"{SLACK_BASE.rstrip('/')}/client/{team}/{cid}"
 
 
@@ -831,7 +846,7 @@ def slack_attach(g):
         type_line("slack", "compose", text)
     s = site_state(); s.setdefault("slack", {})["staged"] = {"file": path, "text": text or "", "chat": h}; save_site_state(s)
     print(f"STAGED, not sent. conversation: {h}\n  file: {path}\n  message: {text or '(none)'}")
-    print(f"To send, only after Aadit approves exactly this:\n  tab slack send --confirmed --expect {json.dumps(h + '=1')}")
+    print(f"To send, only after the user approves exactly this:\n  tab slack send --confirmed --expect {json.dumps(h + '=1')}")
 
 
 def slack_send(g):
@@ -859,7 +874,7 @@ def slack_send(g):
         what = f"file: {name}" + (f" text: {st['text']}" if st.get("text") else "")
     if recent_sends("slack", h, what) and not g["--again"]:
         sys.exit(f"refused: the same {what[:80]!r} went to {h!r} in the last 15 minutes. Add --again only if "
-                 "Aadit asked for a second copy. Nothing was sent.")
+                 "the user asked for a second copy. Nothing was sent.")
     before = {r["ts"] for r in slack_rows(60)}
     if text is not None:
         type_line("slack", "compose", text)
@@ -908,7 +923,7 @@ def site_help(site):
         if keep:
             out.append(l)
     print("\n".join(out))
-    print("\nSending needs --confirmed (Aadit's approval of that exact message to that chat) and "
+    print("\nSending needs --confirmed (the user's approval of that exact message to that chat) and "
           "--expect \"<chat name>=1\".\nSelectors: the table at the top of " + os.path.abspath(__file__))
 
 

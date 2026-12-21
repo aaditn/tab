@@ -15,7 +15,7 @@ Steps:
   6. waits until a profile connects; adds the id Chrome really gave the
      extension, so the link works however Chrome computed it
 """
-import os, shutil, subprocess, sys, time
+import json, os, shutil, subprocess, sys, time
 
 if sys.version_info < (3, 8):
     sys.exit("/tab needs Python 3.8 or newer.")
@@ -76,6 +76,8 @@ def register_all(extra_ids=()):
     folder's ids. Returns True if anything changed."""
     launcher = P.write_launcher(NATIVE) if not CHECK else None
     ids = set(P.unpacked_ids(EXT)) | P.loaded_ids(EXT) | set(extra_ids)
+    if P.STORE_ID:
+        ids.add(P.STORE_ID)
     changed, missing = False, []
     for name, data, exes, target in P.browsers():
         if not os.path.isdir(data) and not any(x and os.path.exists(x) for x in exes):
@@ -192,4 +194,15 @@ if problems:
     print(f"Not ready: {len(problems)} thing(s) to fix above.\n")
     sys.exit(1)
 tab = os.path.join(HERE, "scripts", "tab.cmd" if P.OS == "windows" else "tab")
-print(f"Ready. Ask Claude Code to use /tab, or try:\n  {tab} profiles\n")
+server = os.path.join(HERE, "mcp", "server.py")
+py = sys.executable
+desktop = json.dumps({"mcpServers": {"tab": {"command": py, "args": [server]}}}, indent=2)
+print(f"""Ready. Claude Code already has the /tab skill. To use /tab from any MCP client:
+
+  Claude Code    claude mcp add tab -- "{py}" "{server}"
+  Codex          codex mcp add tab -- "{py}" "{server}"
+  Claude Desktop, Cursor, others: add to their MCP config
+{chr(10).join("    " + l for l in desktop.splitlines())}
+
+Or by hand:  {tab} profiles
+""")

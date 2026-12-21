@@ -92,9 +92,14 @@ class Transport(unittest.TestCase):
         sys.path.insert(0, os.path.join(ROOT, "scripts"))
         import tabplat
         # Chrome's id for an unpacked extension at this path (checked against a real Chrome)
-        if tabplat.OS != "windows":
-            self.assertEqual(tabplat.unpacked_ids("/Users/aaditnoronha/.agents/skills/tab/extension")[0],
-                             "afmohaginehbhjaeehikbnoanehmomga")
+        # Chrome's rule: sha256 of the folder path, first 32 hex digits mapped 0-f -> a-p
+        # (checked against real Chrome installs). On Windows a second, UTF-16 form is listed too.
+        import hashlib
+        path = os.path.realpath(os.path.join(ROOT, "extension"))
+        want = "".join(chr(97 + int(c, 16)) for c in hashlib.sha256(path.encode()).hexdigest()[:32])
+        ids = tabplat.unpacked_ids(path)
+        self.assertEqual(ids[0], want)
+        self.assertRegex(ids[0], r"^[a-p]{32}$")
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

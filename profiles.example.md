@@ -22,3 +22,11 @@ Pick the profile BEFORE `tab start <profile-dir> [url]`. First match wins.
 ## If it's still unclear
 
 Ask which account to use. Never guess between two signed-in accounts.
+
+## Chat add-on
+
+Chat sites profile: `Default`
+(the profile `tab wa` and `tab slack` use unless told otherwise)
+
+Slack workspace: `T0000000000`
+(optional: the workspace id `tab slack` opens by default; it is the `T...` part of app.slack.com/client/T.../...)
